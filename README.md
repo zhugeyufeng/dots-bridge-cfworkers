@@ -208,7 +208,7 @@ sequenceDiagram
     T->>A: 唤醒："N unread … Run: towery read"
     A->>B: 通知 + Agent Guide + 工具（shell / Bash）
     Note over B: 识别出 Towery 通知，不转给 dots
-    B-->>A: tool call：towery read --max-bytes 12000
+    B-->>A: tool call：towery read --mine --max-bytes 12000
     A->>A: 在本机执行 towery read
     A->>B: 命令输出（任务内容）
     B->>D: 只转发任务内容
@@ -225,7 +225,8 @@ sequenceDiagram
 - **Agent Guide**（`<towery-context>` 块）始终不转给 dots。在 Towery 任务里，其余 system / instructions 也不转发。
 - **读消息**：如果 `towery read` 返回的是指南更新（需要 `--guide-seen` 确认）或分段输出（`--part N`），bridge 会让 agent 继续执行对应命令，也都不经过 dots。
 - **发结果**：bridge 根据工具描述判断 shell 类型。PowerShell 用 `@'…'@ | towery send -`，其他用 `towery send - <<'EOF'`，所以正文里的引号和换行都不需要转义。
-- **dots 自己的工具调用**：处理任务时，dots 仍然可以按工具调用透传让 agent 执行别的命令。等它最后回复纯文本，bridge 再发回 Towery。
+- **只读与自己有关的消息**：唤醒后执行 `towery read --mine`，只完整输出和该成员有关的消息，其余每条只留一行摘要。这样 dots 要读的内容更少，回复也更快。
+- **dots 自己的工具调用**：Towery 任务里只给 dots 提供 agent 的 shell 工具，不附带读文件、打补丁等其他工具，工具说明从最多 6000 字缩到几百字。dots 仍然可以通过 shell 在本机执行任何需要的命令。等它最后回复纯文本，bridge 再发回 Towery。
 
 dots 和 bridge 都在云端，碰不到你的电脑。本机的 `towery` 命令始终由 agent 执行，所以**运行 agent 的每台机器上，`towery` 都必须能在 PATH 里找到**。
 

@@ -322,6 +322,7 @@ export class OpenAIConnector {
       let wrap: ((reply: string) => ToolCall) | null = null;
       if (towery) {
         turn.text = towery.text;
+        turn.tools = towery.tools;
         turn.instructions = null;
         wrap = towery.wrap;
       }

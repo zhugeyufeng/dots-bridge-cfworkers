@@ -513,14 +513,20 @@ async function main() {
   console.log("Towery relay");
   const notification = "[towery] #ops: 2 unread (latest from alice, you were mentioned). Run: towery read";
   const guide = "<towery-context>GUIDE-SECRET towery rules</towery-context>";
-  const shellTools = [{ type: "function", name: "shell", description: "Runs a shell command", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } }];
+  const shellTools = [
+    { type: "function", name: "shell", description: "Runs a shell command", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+    { type: "function", name: "apply_patch", description: "Edit files with a patch", parameters: { type: "object", properties: { patch: { type: "string" } } } },
+  ];
   let before = receivedTexts.length;
   c = await postJson("/v1/responses", { model: "dots", tools: shellTools, instructions: guide, input: [{ role: "user", content: notification }] }, bearer);
   body = await c.json();
   const readCall = body.output?.[0];
   check(
     "notification -> bridge asks the agent to run towery read (dots not called)",
-    c.headers.get("x-dots-bridge-local") === "towery" && readCall?.type === "function_call" && JSON.parse(readCall.arguments).command.startsWith("towery read") && receivedTexts.length === before,
+    c.headers.get("x-dots-bridge-local") === "towery" &&
+      readCall?.type === "function_call" &&
+      JSON.parse(readCall.arguments).command === "towery read --mine --max-bytes 12000" &&
+      receivedTexts.length === before,
     body,
   );
   const history = [{ role: "user", content: notification }, readCall, { type: "function_call_output", call_id: readCall?.call_id, output: "msg#5 alice: @dots please say hi\n" }];
@@ -528,6 +534,7 @@ async function main() {
   body = await c.json();
   const sent = receivedTexts.at(-1) ?? "";
   check("dots receives only the read content", receivedTexts.length === before + 1 && sent.includes("please say hi") && !sent.includes("[towery]") && !sent.includes("GUIDE-SECRET"), sent);
+  check("Towery task offers only the shell tool", sent.includes("- shell ") && !sent.includes("apply_patch"), sent);
   const sendCall = body.output?.[0];
   const sendCommand = sendCall?.type === "function_call" ? JSON.parse(sendCall.arguments).command : "";
   check(
