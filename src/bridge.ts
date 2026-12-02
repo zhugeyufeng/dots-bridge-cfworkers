@@ -18,6 +18,19 @@ import {
   CONSUMER_RE,
 } from "./util";
 import { signedBody, signingKey, validateUrl, WebhookDestinationError, type WebhookPost } from "./webhooks";
+import { FILE_ID_RE, type FileInfo, Files, MAX_ATTACHMENTS, type PublicFile } from "./files";
+
+const attachmentSchema = {
+  type: "object",
+  properties: {
+    file_id: { type: "string" },
+    name: { type: "string" },
+    mime_type: { type: "string" },
+    size: { type: "integer" },
+    download_url: { type: "string", description: "Temporary link; download the file to read it." },
+    expires_at: { type: "string" },
+  },
+};
 
 export const EVENT_NAME = "app.message.created";
 export const EVENT = {
@@ -45,6 +58,7 @@ export const EVENT = {
       text: { type: "string" },
       channel: { type: "string" },
       metadata: { type: "object", additionalProperties: true },
+      attachments: { type: "array", items: attachmentSchema, description: "Files sent with the message." },
     },
     required: ["request_id", "text", "channel", "metadata"],
     additionalProperties: false,
@@ -64,16 +78,26 @@ export interface MessageInput {
   subscription_id: string | null;
   metadata: Record<string, unknown>;
   idempotency_key: string | null;
+  /** IDs of files uploaded with POST /api/files (or stored by the connector). */
+  attachments: string[];
 }
 
-/** Validate the HTTP/connector submission payload (upstream MessageInput, strict). */
+/** Validate the HTTP/connector submission payload (upstream MessageInput, strict, plus attachments). */
 export function parseMessageInput(payload: unknown): MessageInput {
   const invalid = () =>
-    new BridgeError("invalid_message", "Invalid message fields; check text, channel and metadata.", 422);
+    new BridgeError("invalid_message", "Invalid message fields; check text, channel, metadata and attachments.", 422);
   if (!isObject(payload)) throw invalid();
-  const allowed = new Set(["text", "channel", "subscription_id", "metadata", "idempotency_key"]);
+  const allowed = new Set(["text", "channel", "subscription_id", "metadata", "idempotency_key", "attachments"]);
   if (Object.keys(payload).some((k) => !allowed.has(k))) throw invalid();
-  const { text, channel = "default", subscription_id = null, metadata = {}, idempotency_key = null } = payload;
+  const { text, channel = "default", subscription_id = null, metadata = {}, idempotency_key = null, attachments = [] } = payload;
+  if (
+    !Array.isArray(attachments) ||
+    attachments.length > MAX_ATTACHMENTS ||
+    attachments.some((a) => typeof a !== "string" || !FILE_ID_RE.test(a)) ||
+    new Set(attachments).size !== attachments.length
+  ) {
+    throw invalid();
+  }
   if (!nonEmptyText(text, 16000)) throw invalid();
   if (!validChannel(channel)) throw invalid();
   if (subscription_id !== null && (typeof subscription_id !== "string" || !subscription_id || subscription_id.length > 128)) {
@@ -89,7 +113,16 @@ export function parseMessageInput(payload: unknown): MessageInput {
     subscription_id: subscription_id as string | null,
     metadata,
     idempotency_key: idempotency_key as string | null,
+    attachments: attachments as string[],
   };
+}
+
+/** A file ChatGPT passes to a tool declared with `openai/fileParams`. */
+export interface OpenAIFileRef {
+  download_url: string;
+  file_id?: string;
+  mime_type?: string;
+  file_name?: string;
 }
 
 function validRequestId(value: unknown): value is string {
@@ -98,6 +131,7 @@ function validRequestId(value: unknown): value is string {
 
 export class DotsBridge {
   readonly cipher: Cipher;
+  readonly files: Files;
   private listeners = new Set<() => void>();
   private ready: Promise<void> | null = null;
 
@@ -108,6 +142,50 @@ export class DotsBridge {
     private scheduleDelivery: (atSeconds: number) => Promise<void>,
   ) {
     this.cipher = new Cipher(settings.storageKey);
+    this.files = new Files(store);
+  }
+
+  // ----- attachments -----
+
+  /** Download files ChatGPT handed to a tool (openai/fileParams) and return their bridge IDs. */
+  async importOpenAIFiles(value: unknown): Promise<string[]> {
+    if (value === undefined || value === null) return [];
+    const list = Array.isArray(value) ? value : [value];
+    if (list.length > MAX_ATTACHMENTS) throw new BridgeError("too_many_files", `Attach at most ${MAX_ATTACHMENTS} files.`, 422);
+    const ids: string[] = [];
+    for (const [i, ref] of list.entries()) {
+      if (!isObject(ref) || typeof ref.download_url !== "string") {
+        throw new BridgeError("invalid_attachment", "Each attachment needs a download_url.", 422);
+      }
+      const info = await this.files.fetchRemote(ref.download_url, ref.file_name ?? null, ref.mime_type ?? null, "dots", this.settings.allowInsecureCallbacks, i);
+      ids.push(info.id);
+    }
+    return ids;
+  }
+
+  /** The files attached to one received message (reply, progress or push). */
+  receivedFiles(receivedId: string): FileInfo[] {
+    return this.files.linked("rcv:" + receivedId);
+  }
+
+  /** The files dots attached to its final reply for a request. */
+  replyFiles(requestId: string): FileInfo[] {
+    const row = this.store.first<{ id: string }>("SELECT id FROM received_messages WHERE request_id=? AND kind='reply'", requestId);
+    return row ? this.receivedFiles(row.id) : [];
+  }
+
+  /** getMessage plus signed links for the request's and the reply's attachments. */
+  async describeMessage(requestId: string, base: string): Promise<Record<string, unknown>> {
+    const message = this.getMessage(requestId);
+    const ttl = this.settings.replyTimeoutSeconds + 3600;
+    message.attachments = await this.files.publicFiles(this.files.linked("msg:" + requestId), base, ttl);
+    message.reply_attachments = await this.files.publicFiles(this.replyFiles(requestId), base);
+    return message;
+  }
+
+  /** Add signed attachment links to received messages. */
+  async withFiles<T extends { id: string }>(messages: T[], base: string): Promise<(T & { attachments: PublicFile[] })[]> {
+    return Promise.all(messages.map(async (m) => ({ ...m, attachments: await this.files.publicFiles(this.receivedFiles(m.id), base) })));
   }
 
   get ownerUserId(): string {
@@ -330,7 +408,10 @@ export class DotsBridge {
 
   // ----- requests -----
 
-  async submit(message: MessageInput): Promise<Record<string, unknown>> {
+  /** `base` is the public origin used for the attachments' signed links. */
+  async submit(message: MessageInput, base: string | null = null): Promise<Record<string, unknown>> {
+    const attachments = message.attachments ?? [];
+    const files = this.files.resolve(attachments);
     let canonical: string;
     try {
       canonical = canonicalJson({
@@ -338,6 +419,7 @@ export class DotsBridge {
         channel: message.channel,
         subscription_id: message.subscription_id,
         metadata: message.metadata,
+        ...(attachments.length ? { attachments } : {}),
       });
     } catch {
       throw new BridgeError("invalid_metadata", "metadata must contain finite JSON values.", 422);
@@ -359,13 +441,14 @@ export class DotsBridge {
     const t = now();
     const requestId = "req_" + uuidHex();
     const eventId = "evt_" + uuidHex();
-    const event = {
-      eventId,
-      name: EVENT_NAME,
-      timestamp: iso8601(t),
-      cursor: null,
-      data: { request_id: requestId, text: message.text, channel: message.channel, metadata: message.metadata },
-    };
+    const data: Record<string, unknown> = { request_id: requestId, text: message.text, channel: message.channel, metadata: message.metadata };
+    if (files.length) {
+      const origin = base ?? this.settings.publicBaseUrl;
+      if (!origin) throw new BridgeError("base_url_required", "Set PUBLIC_BASE_URL to send attachments.", 500);
+      // Links stay valid for the whole reply window so dots can download them when it gets to the task.
+      data.attachments = await this.files.publicFiles(files, origin, this.settings.replyTimeoutSeconds + 3600);
+    }
+    const event = { eventId, name: EVENT_NAME, timestamp: iso8601(t), cursor: null, data };
     const eventJson = JSON.stringify(event);
     if (utf8Length(eventJson) > 262144) {
       throw new BridgeError("message_too_large", "Serialized event exceeds 256 KiB.", 413);
@@ -385,6 +468,7 @@ export class DotsBridge {
       event: eventJson,
     });
     const result = this.checkIdempotency(row, fingerprint);
+    if (row.request_id === requestId) this.files.link("msg:" + requestId, attachments);
     await this.scheduleDelivery(t);
     return result;
   }
@@ -400,12 +484,20 @@ export class DotsBridge {
     return publicMessage(this.store.message(requestId));
   }
 
-  replyToApp(requestId: unknown, text: unknown): Record<string, unknown> {
+  replyToApp(requestId: unknown, text: unknown, fileIds: string[] = []): Record<string, unknown> {
     if (!nonEmptyText(text, 64000)) throw new BridgeError("invalid_reply", "Reply must contain 1–64000 characters.", 422);
     if (typeof requestId !== "string") throw new BridgeError("message_not_found", "No matching message.", 404);
     const row = this.store.saveReply(requestId, text);
+    // Link before waking waiters so they see the reply and its files together.
+    const received = this.store.first<{ id: string }>("SELECT id FROM received_messages WHERE request_id=? AND kind='reply'", requestId);
+    if (received) this.files.link("rcv:" + received.id, fileIds);
     this.notify();
-    return { request_id: row.request_id, reply: row.reply, replied_at: iso8601(row.replied_at!) };
+    return {
+      request_id: row.request_id,
+      reply: row.reply,
+      replied_at: iso8601(row.replied_at!),
+      ...(fileIds.length ? { attachments: fileIds } : {}),
+    };
   }
 
   async reportProgress(requestId: unknown, text: unknown, idempotencyKey: unknown): Promise<ReceivedMessage> {
@@ -426,12 +518,15 @@ export class DotsBridge {
     return result;
   }
 
-  async sendToApp(args: {
-    text: unknown;
-    idempotency_key: unknown;
-    channel?: unknown;
-    metadata?: unknown;
-  }): Promise<ReceivedMessage> {
+  async sendToApp(
+    args: {
+      text: unknown;
+      idempotency_key: unknown;
+      channel?: unknown;
+      metadata?: unknown;
+    },
+    fileIds: string[] = [],
+  ): Promise<ReceivedMessage> {
     const invalid = () =>
       new BridgeError("invalid_push", "Expected valid text, channel, JSON metadata and idempotency_key.", 422);
     const channel = args.channel ?? "default";
@@ -454,6 +549,7 @@ export class DotsBridge {
       idempotencyKey: args.idempotency_key,
       fingerprint: await sha256Hex(canonical),
     });
+    this.files.link("rcv:" + result.id, fileIds);
     this.notify();
     return result;
   }

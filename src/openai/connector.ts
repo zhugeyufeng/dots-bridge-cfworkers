@@ -28,12 +28,21 @@ import {
 } from "./formats";
 import { MAX_MESSAGE, parseToolCalls, toolPrompt, type ToolCall } from "./tools";
 import { plan as planTowery, stripGuide } from "./towery";
+import { MAX_ATTACHMENTS, type PublicFile } from "../files";
+import type { Media } from "./formats";
 
 const MAX_INSTRUCTIONS = 8000;
 
 type Obj = Record<string, unknown>;
 
-const MAX_REQUEST_BYTES = 300 * 1024;
+/** Model API requests may carry base64 images and files. */
+const MAX_REQUEST_BYTES = 30 * 1024 * 1024;
+
+/** Links to the files dots attached, appended to the reply text for formats without file output. */
+function linksText(files: PublicFile[]): string {
+  if (!files.length) return "";
+  return "\n\nAttachments (download links valid for 10 minutes):\n" + files.map((f) => `- [${f.name}](${f.download_url})`).join("\n");
+}
 const MAX_QUEUED_RESPONSES = 16;
 const HEARTBEAT_MS = 15_000;
 const RECHECK_MS = 5_000;
@@ -269,6 +278,21 @@ export class OpenAIConnector {
     return "openai:" + (await sha256Hex(raw));
   }
 
+  /** Store the images and files a client sent; returns their bridge file IDs. */
+  private async storeMedia(media: Media[]): Promise<string[]> {
+    const ids: string[] = [];
+    for (const [i, m] of media.slice(0, MAX_ATTACHMENTS).entries()) {
+      const files = this.bridge.files;
+      let info;
+      if (m.text !== undefined) info = await files.put(new TextEncoder().encode(m.text), m.name, m.mime ?? "text/plain", "client", i);
+      else if (m.data !== undefined) info = await files.putBase64(m.data, m.name, m.mime, "client", i);
+      else if (m.url?.startsWith("data:")) info = await files.putBase64(m.url, m.name, m.mime, "client", i);
+      else if (m.url) info = await files.fetchRemote(m.url, m.name ?? null, m.mime ?? null, "client", this.settings.allowInsecureCallbacks, i);
+      if (info) ids.push(info.id);
+    }
+    return ids;
+  }
+
   /**
    * The one bridge message dots receives for a turn: standing instructions (in full only when
    * they changed since the last message on this channel), the turn text, then the tool list.
@@ -306,39 +330,48 @@ export class OpenAIConnector {
     try {
       await this.authorize(request);
       const declared = Number(request.headers.get("content-length") ?? "0");
-      if (declared > MAX_REQUEST_BYTES) throw new ProtocolError("Request body exceeds 300 KiB.", { status: 413 });
+      if (declared > MAX_REQUEST_BYTES) throw new ProtocolError(`Request body exceeds ${MAX_REQUEST_BYTES / 1024 / 1024} MiB.`, { status: 413 });
+      const base = this.settings.publicBaseUrl ?? new URL(request.url).origin;
       const payload = parseJson(await request.text());
       const parsed = format.parse(payload, this.settings.connectorModel, this.settings.connectorTools);
       if (parsed.stream && !protocol.endsWith(".stream")) protocol += ".stream";
       const turn = parsed.turn;
       turn.instructions = stripGuide(turn.instructions);
-      // Towery members: the bridge runs `towery read` / `towery send` through the agent and
-      // only the task content reaches dots.
-      const towery = this.settings.connectorTools === "passthrough" ? planTowery(turn.userText ?? null, turn.calls ?? [], turn.results ?? [], turn.tools) : null;
+      // Towery members: the bridge runs `towery read` / `towery send` (and moves attachments)
+      // through the agent, and only the task content reaches dots.
+      const uploadUrl = turn.tools.length ? await this.bridge.files.uploadUrl(base) : "";
+      const towery =
+        this.settings.connectorTools === "passthrough" ? planTowery(turn.userText ?? null, turn.calls ?? [], turn.results ?? [], turn.tools, uploadUrl) : null;
       if (towery && towery.kind !== "task") {
         log("towery_relay", { ...lifecycle, protocol, code: towery.kind === "call" ? "towery_command" : "towery_done" });
         return this.local(format, parsed.model, parsed.stream, towery.kind === "call" ? { call: towery.call } : { text: towery.text });
       }
-      let wrap: ((reply: string) => ToolCall) | null = null;
+      let wrap: ((reply: string, files: PublicFile[]) => ToolCall) | null = null;
+      let attachments: string[] = [];
       if (towery) {
         turn.text = towery.text;
         turn.tools = towery.tools;
         turn.instructions = null;
         wrap = towery.wrap;
+        attachments = towery.attachments.filter((id) => this.bridge.files.info(id));
       }
-      const finalize = (reply: string): ToolCall[] | null => parseToolCalls(reply, turn.tools) ?? (wrap ? [wrap(reply)] : null);
+      // Images and files the client sent with the latest user message.
+      attachments = [...attachments, ...(await this.storeMedia(turn.media ?? []))].slice(0, MAX_ATTACHMENTS);
+      const finalize = (reply: string, files: PublicFile[]): ToolCall[] | null =>
+        parseToolCalls(reply, turn.tools) ?? (wrap ? [wrap(reply, files)] : null);
       const key = await this.idempotencyKey(request);
       const composed = await this.compose(turn);
-      requestId = await this.enqueue(composed.text, parsed.model, format.protocol, key);
+      requestId = await this.enqueue(composed.text, parsed.model, format.protocol, key, attachments, base);
       composed.remember?.();
       log("request_accepted", { ...lifecycle, protocol, request_id: requestId });
       ctx = { requestId, model: parsed.model, created: Math.floor(Date.now() / 1000), inputText: composed.text };
       const deadline = started + this.replyTimeoutMs;
-      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal, finalize);
+      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal, finalize, base);
       const reply = await this.waitForReply(requestId, deadline, request.signal);
-      const calls = finalize(reply);
+      const files = await this.bridge.files.publicFiles(this.bridge.replyFiles(requestId), base);
+      const calls = finalize(reply, files);
       log("final_received", { ...lifecycle, protocol, request_id: requestId, code: calls ? "tool_calls" : null });
-      return json(calls ? format.toolReply(calls, ctx) : format.reply(reply, ctx), 200, { "X-Dots-Request-ID": requestId });
+      return json(calls ? format.toolReply(calls, ctx) : format.reply(reply + linksText(files), ctx), 200, { "X-Dots-Request-ID": requestId });
     } catch (error) {
       if (error instanceof Aborted) return json({}, 499);
       if (error instanceof RequestCancelledError) {
@@ -380,7 +413,8 @@ export class OpenAIConnector {
     deadline: number,
     lifecycle: Obj,
     signal: AbortSignal,
-    finalize: (reply: string) => ToolCall[] | null,
+    finalize: (reply: string, files: PublicFile[]) => ToolCall[] | null,
+    base: string,
   ): Response {
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
@@ -404,8 +438,10 @@ export class OpenAIConnector {
             continue;
           }
           if (result.done) throw new BridgeError("invalid_response", "Response ended before a final reply.", 502);
-          const message = result.value;
-          const calls = message.kind === "reply" ? finalize(message.text) : null;
+          const received = result.value;
+          const files = await this.bridge.files.publicFiles(this.bridge.receivedFiles(received.id), base);
+          const message = files.length ? { ...received, text: received.text + linksText(files) } : received;
+          const calls = received.kind === "reply" ? finalize(received.text, files) : null;
           log(message.kind === "cancel" ? "request_cancelled" : message.kind === "reply" ? "final_received" : "progress_received", {
             ...lifecycle,
             request_id: requestId,
@@ -444,14 +480,25 @@ export class OpenAIConnector {
     });
   }
 
-  private async enqueue(text: string, model: string, protocol: string, key: string | null): Promise<string> {
-    const result = await this.bridge.submit({
-      text,
-      channel: this.settings.connectorChannel,
-      subscription_id: this.settings.connectorSubscriptionId,
-      metadata: { connector: "openai", protocol, model },
-      idempotency_key: key,
-    });
+  private async enqueue(
+    text: string,
+    model: string,
+    protocol: string,
+    key: string | null,
+    attachments: string[] = [],
+    base: string | null = null,
+  ): Promise<string> {
+    const result = await this.bridge.submit(
+      {
+        text,
+        channel: this.settings.connectorChannel,
+        subscription_id: this.settings.connectorSubscriptionId,
+        metadata: { connector: "openai", protocol, model },
+        idempotency_key: key,
+        attachments,
+      },
+      base,
+    );
     const requestId = result.request_id;
     if (typeof requestId !== "string" || !requestId) throw new BridgeError("invalid_response", "Bridge did not return a request ID.", 502);
     return requestId;

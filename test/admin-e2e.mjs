@@ -101,4 +101,15 @@ const run = spawnSync(process.execPath, ["test/e2e.mjs"], {
   stdio: "inherit",
   env: { ...process.env, BRIDGE_URL: BASE, API_KEY: apiKey, OWNER_KEY: ownerKey, E2E_VARS_FILE: process.env.E2E_VARS_FILE ?? ".dev.vars.example" },
 });
+console.log("\nRecent runs on the dashboard (after the e2e run)");
+// The pooled keep-alive connection may have been closed while e2e.mjs ran; retry once on a fresh one.
+res = await post("/admin/login", { owner_key: ownerKey }).catch(() => post("/admin/login", { owner_key: ownerKey }));
+const again = cookieOf(res);
+html = await (await fetch(BASE + "/admin", { headers: { cookie: again } })).text();
+const runsSection = html.slice(html.indexOf("<h2>最近运行</h2>"), html.indexOf("<h2>在 dots 中注册插件</h2>"));
+const rows = (runsSection.match(/<tr><td><time/g) ?? []).length;
+check("dashboard shows the recent runs card", runsSection.startsWith("<h2>最近运行</h2>"), html.slice(0, 500));
+check("five recent runs listed", rows === 5, runsSection.slice(0, 800));
+check("run status and duration stats shown", /最近一次任务/.test(runsSection) && /平均耗时/.test(runsSection) && /\d+(\.\d)? 秒/.test(runsSection), runsSection.slice(0, 800));
+console.log(`\nadmin: ${passes} passed, ${failures} failed`);
 process.exit(failures || run.status ? 1 : 0);

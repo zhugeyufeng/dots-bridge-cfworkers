@@ -18,6 +18,7 @@
   - Anthropic Messages：`/v1/messages`（REST / SSE）、`/v1/messages/count_tokens`
   - Gemini API：`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（`?alt=sse` 或 JSON 数组）、`:countTokens`
 - **可靠投递**：Standard Webhooks 签名、回调挑战校验、指数退避重试（尊重 `Retry-After`）、30 秒租约、410 自动删除订阅。
+- **附件**（本移植新增，双向）：应用、模型 API 客户端和 Towery 都可以把文件交给 dots；dots 也可以在回复里附带文件（通过 ChatGPT Apps SDK 的 `openai/fileParams`）。文件存放在 Durable Object 的 SQLite 里，**保留 10 分钟**，用带签名的临时链接访问。详见[附件](#附件)。
 
 ## 架构
 
@@ -77,6 +78,7 @@ npx wrangler deploy
 1. 首次访问显示“初始化”页面，点击 **生成密钥并完成初始化**。Worker 会随机生成 `OWNER_KEY`、`API_KEY`、`STORAGE_KEY` 并保存在 Durable Object 中。
 2. 页面会显示一次 `OWNER_KEY` 和 `API_KEY`，请保存好。`OWNER_KEY` 是登录管理页面和 OAuth 同意页的密码；`API_KEY` 之后也能在管理页面查看。
 3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面可以：
+   - 查看**最近运行**：判断最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），列出最近 5 次任务的来源、状态、耗时和内容摘要，并统计平均耗时、最长耗时和平均首次进度时间；
    - 查看填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；
    - 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`，保存后立即生效，无需重新部署；
    - 查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY`；
@@ -173,7 +175,7 @@ curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
 
 对所有格式都适用：
 
-- 只转发**最后一条用户消息**中的文本，或者上一轮之后返回的工具结果。历史消息、图片和文件都会被忽略；图片仅在 OpenAI 两种格式里会报 400。
+- 只转发**最后一条用户消息**中的文本，或者上一轮之后返回的工具结果，历史消息会被忽略。最后一条用户消息里的图片和文件会作为附件交给 dots（见[附件](#附件)）；只有图片、没有文字也可以。音频输入仍然不支持。
 - system / developer / `instructions` 等常驻指令会转给 dots：内容变化时转发全文（最多 8000 字），没变时只附一行说明。bridge 按频道记录上次发送的摘要。
 - 结构化输出（JSON schema）会返回 400。
 - 流式响应不是逐 token 生成：dots 的进度消息（后接空行）和最终回复各算一块。返回的 token 用量是按"4 个字符 ≈ 1 token"估算的。
@@ -293,6 +295,54 @@ echo 'export PATH="$HOME/.towery/bin:$PATH"' >> ~/.bashrc
 | agent 是否执行了命令 | `towery member terminal show <成员名>` |
 | 报 `towery: command not found` / 无法识别 `towery` | PATH 没配好，回到第 2 步 |
 | dots 只回复文字，不执行命令 | 确认 `CONNECTOR_TOOLS` 是 `passthrough`，并检查 agent 请求里是否带了工具 |
+| Towery 附件没传到 dots | 看 agent 终端里上传命令（`curl … /files/upload?…`）的输出；agent 机器上需要有 `curl`（Windows 用 `curl.exe`，Windows 10 起自带） |
+
+## 附件
+
+附件双向可用：
+
+| 方向 | 怎么用 |
+| --- | --- |
+| 应用 → dots | 先 `POST /api/files` 上传，再在 `POST /api/messages` 的 `attachments` 里填文件 ID |
+| 模型 API 客户端 → dots | 直接在最后一条用户消息里放图片或文件：Chat 的 `image_url` / `file`、Responses 的 `input_image` / `input_file`、Anthropic 的 `image` / `document`、Gemini 的 `inlineData` / `fileData` |
+| Towery → dots | 自动处理：`towery read` 会把附件存到 agent 本机，bridge 让 agent 用签名上传链接传上来 |
+| dots → 应用 | dots 调用 `reply_to_app` / `send_to_app` 时带 `attachments`。这两个工具通过 `openai/fileParams` 声明了文件参数，ChatGPT 会把文件的 `download_url` 交给 bridge，bridge 立即下载保存 |
+| dots → 模型 API 客户端 | 回复文本末尾附上 "Attachments" 下载链接。这些格式没有标准的模型输出文件字段 |
+| dots → Towery | 自动处理：bridge 让 agent 把文件下载到 `$TOWERY_MEMBER_HOME/dots-bridge-files/`，再执行 `towery send --attach …` |
+
+dots 一侧：事件 `app.message.created` 和 `get_message` 的 `attachments` 列表里，每个文件都有临时 `download_url`，dots 在自己的云端电脑上下载即可。
+
+**HTTP API**
+
+```sh
+# 上传（原始字节；也支持 multipart/form-data，一次最多 10 个文件）
+curl -s "https://YOUR-WORKER/api/files?name=report.pdf" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/pdf" --data-binary @report.pdf
+# → {"file_id":"file_…","name":"report.pdf","mime_type":"application/pdf","size":…,"download_url":"https://…","expires_at":"…","files":[…]}
+
+# 发送带附件的消息
+curl -s https://YOUR-WORKER/api/messages \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"text":"请看附件里的报告","attachments":["file_…"]}'
+
+# 查询：attachments 是请求的附件，reply_attachments 是 dots 回复的附件
+curl -s https://YOUR-WORKER/api/messages/req_… -H "Authorization: Bearer $API_KEY"
+```
+
+`GET /api/messages/{id}/responses` 和 `GET /api/received` 里的每条消息也带 `attachments`。`GET /api/files/{file_id}` 可以直接用 API key 下载。
+
+**限制**
+
+| 项目 | 限制 |
+| --- | --- |
+| 保留时间 | **10 分钟**（从存入起计），到期自动删除；所有下载链接也在此之前失效 |
+| 单个文件 | 20 MiB |
+| 每条消息 | 10 个附件 |
+| 总容量 | 1 GiB（超过时返回 507，等旧文件过期即可） |
+| 下载链接 | 持有链接即可下载，不需要 API key，请勿公开分享 |
+| 远程 URL | 客户端给的图片 / 文件 URL 必须是公网 HTTPS，由 bridge 下载保存 |
+
+因为文件只保留 10 分钟，dots 要在收到任务后尽快下载附件。dots 处理太久时，附件链接可能已经失效，需要应用重新上传。
 
 ## 配置
 
@@ -341,6 +391,7 @@ echo 'export PATH="$HOME/.towery/bin:$PATH"' >> ~/.bashrc
 - **时间戳**精度为毫秒（上游为微秒），格式仍是 ISO 8601 UTC。
 - **密钥存放位置**：用管理页面生成时，三个密钥保存在 Durable Object 的 SQLite 中（与数据放在一起）。若希望加密密钥与数据分离，请改用 Worker Secret。
 - **计费提示**：等待中的 REST/SSE 请求和打开的 WebSocket 会让 Durable Object 保持活跃，按 DO 时长计费。长时间挂着的推送 WebSocket 请留意用量。
+- **附件**：上游只支持文本。这里新增了 `/api/files`、`/files/*` 签名链接，事件和 `get_message` 里的 `attachments` 字段，以及 `reply_to_app` / `send_to_app` 的 `attachments` 参数。附件保存在 SQLite 里，**不加密**，10 分钟后删除。
 
 ## 本地开发与测试
 

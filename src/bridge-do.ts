@@ -18,6 +18,9 @@ import { BridgeError, json, now, safeEqual } from "./util";
 import { makeWebhookPost } from "./webhooks";
 
 const MAX_REQUEST_BYTES = 300 * 1024;
+/** File uploads and model API requests (which may carry base64 images) get a larger limit. */
+const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
+const LARGE_BODY = /^\/(?:api\/files$|files\/upload$|v1\/|v1beta\/|v1alpha\/)/;
 const MAX_DELIVERIES_PER_ALARM = 50;
 
 export class BridgeObject extends DurableObject<Env> {
@@ -144,7 +147,7 @@ export class BridgeObject extends DurableObject<Env> {
       return json({ code: "configuration_error", message: this.configError ?? "Invalid configuration" }, 500);
     }
     const declared = Number(request.headers.get("content-length") ?? "0");
-    if (!Number.isFinite(declared) || declared < 0 || declared > MAX_REQUEST_BYTES) {
+    if (!Number.isFinite(declared) || declared < 0 || declared > (LARGE_BODY.test(path) ? MAX_UPLOAD_BYTES : MAX_REQUEST_BYTES)) {
       return json({ code: "body_too_large", message: "Request body is too large." }, 413);
     }
     try {
@@ -186,8 +189,12 @@ export class BridgeObject extends DurableObject<Env> {
       const oauth = this.oauth(request);
       const token = await oauth.verifyAccessToken(request);
       if (token === "missing" || token === null) return oauth.unauthorized(token === null);
-      return handleMcp(request, this.bridge!, token);
+      return handleMcp(request, this.bridge!, token, this.settings!.publicBaseUrl ?? url.origin);
     }
+
+    // Attachments: signed links, so dots and relaying agents need no API key.
+    if (path === "/files/upload" && method === "POST") return this.bridge!.files.uploadSigned(request, url, this.settings!.publicBaseUrl ?? url.origin);
+    if (/^\/files\/file_[a-f0-9]{32}\/[^/]+$/.test(path) && method === "GET") return this.bridge!.files.serveSigned(url);
 
     if (path.startsWith("/api/")) return this.api(request, url, path);
 
@@ -237,24 +244,30 @@ export class BridgeObject extends DurableObject<Env> {
       bridge.notify();
       return json({});
     }
+    if (segments[0] === "files" && segments.length === 1 && method === "POST") {
+      return bridge.files.upload(request, url, "api", base);
+    }
+    if (segments[0] === "files" && segments.length === 2 && method === "GET") {
+      return bridge.files.serve(segments[1]);
+    }
     if (segments[0] === "messages" && segments.length === 1 && method === "POST") {
       const payload = await parseBody(request);
-      return json(await bridge.submit(parseMessageInput(payload)), 202);
+      return json(await bridge.submit(parseMessageInput(payload), base), 202);
     }
     if (segments[0] === "messages" && segments.length === 2 && method === "GET") {
-      return json(bridge.getMessage(segments[1]));
+      return json(await bridge.describeMessage(segments[1], base));
     }
     if (segments[0] === "messages" && segments.length === 3 && segments[2] === "responses" && method === "GET") {
       const params = query(["after", "limit"]);
       const after = intParam(params, "after", 0, "Invalid after or limit.");
       const limit = intParam(params, "limit", 100, "Invalid after or limit.");
-      return json({ messages: bridge.listResponseMessages(segments[1], after, limit) });
+      return json({ messages: await bridge.withFiles(bridge.listResponseMessages(segments[1], after, limit), base) });
     }
     if (segments[0] === "received" && segments.length === 1 && method === "GET") {
       const params = query(["after", "limit", "channel"]);
       const after = intParam(params, "after", 0, "after and limit must be integers.");
       const limit = intParam(params, "limit", 100, "after and limit must be integers.");
-      return json({ messages: bridge.listReceived(after, limit, params.get("channel")) });
+      return json({ messages: await bridge.withFiles(bridge.listReceived(after, limit, params.get("channel")), base) });
     }
     if (segments[0] === "consumers" && segments.length === 2 && method === "GET") {
       const params = query(["channel"]);

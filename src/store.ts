@@ -45,6 +45,18 @@ const SCHEMA = [
     WHERE kind='push'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS received_messages_progress_key
     ON received_messages(request_id, idempotency_key) WHERE kind='progress'`,
+  // Attachments (files.ts): metadata, 1 MiB chunks, and links to the messages carrying them
+  `CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL, source TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS file_chunks (
+    file_id TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, idx)
+  )`,
+  `CREATE TABLE IF NOT EXISTS file_links (
+    owner TEXT NOT NULL, file_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY (owner, file_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS file_links_file ON file_links(file_id)`,
   // Admin page login sessions (token digests only)
   `CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL)`,
   // OAuth (upstream auth.py)
@@ -90,6 +102,23 @@ export interface MessageRow {
   superseded_by: string | null;
   cancelled_at: number | null;
   creation_order?: number;
+}
+
+export interface RecentRun {
+  request_id: string;
+  channel: string;
+  text: string;
+  metadata: string;
+  created_at: number;
+  expires_at: number;
+  replied_at: number | null;
+  delivery_status: string;
+  attempts: number;
+  status_code: number | null;
+  error: string | null;
+  reply_cancelled: number;
+  superseded_by: string | null;
+  first_progress_at: number | null;
 }
 
 export interface ReceivedRow {
@@ -595,6 +624,17 @@ export class Store {
         "FROM messages WHERE delivery_status IN ('queued','delivering')",
     );
     return row?.t ?? null;
+  }
+
+  /** The most recent requests, newest first, for the admin page's run history. */
+  recentRuns(limit: number): RecentRun[] {
+    return this.all<RecentRun>(
+      "SELECT request_id, channel, text, metadata, created_at, expires_at, replied_at, delivery_status, attempts, " +
+        "status_code, error, reply_cancelled, superseded_by, " +
+        "(SELECT min(received_at) FROM received_messages r WHERE r.request_id=m.request_id AND r.kind='progress') AS first_progress_at " +
+        "FROM messages m ORDER BY created_at DESC LIMIT ?",
+      limit,
+    );
   }
 
   prune(olderThan: number): number {

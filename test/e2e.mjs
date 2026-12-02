@@ -151,19 +151,30 @@ const receivedTexts = [];
 // Plays a dot that follows the bridge's tool protocol. The bridge wraps the turn text in an
 // optional instructions header and an optional tool list; "call:<tool> <path>" asks for a tool
 // call, anything else is echoed back without the wrapping.
-function dotReply(received) {
+// Attachments: the dot downloads every attached file and mentions it ("[got name: content]");
+// "send me a file" makes it reply with a file served by this hook, as ChatGPT would pass one.
+const REPORT = "REPORT-CONTENT";
+const dotFile = { download_url: `http://127.0.0.1:${HOOK_PORT}/dl/report.txt`, file_id: "file-openai-1", file_name: "report.txt", mime_type: "text/plain" };
+async function dotReply(received, attachments = []) {
   receivedTexts.push(received);
   const toolList = received.indexOf("\n\n---\n[dots-bridge] The app that sent");
   let body = toolList >= 0 ? received.slice(0, toolList) : received;
   body = body.replace(/^\[dots-bridge\] Standing instructions[\s\S]*?\n---\n\n/, "").replace(/^\[dots-bridge\] \(The app's standing[^\n]*\n\n/, "");
-  if (body.includes("please say hi")) return "reply-to: 5\nhi from dots";
+  let got = "";
+  for (const a of attachments) got += ` [got ${a.name}: ${await (await fetch(a.download_url)).text()}]`;
+  if (body.includes("send me a file")) return { text: "here is the file" + got, attachments: [dotFile] };
+  if (body.includes("please say hi")) return "reply-to: 5\nhi from dots" + got;
   const call = /^call:(\S+) (\S+)$/.exec(body);
   if (call && toolList >= 0) return JSON.stringify({ tool_calls: [{ name: call[1], arguments: { path: call[2] } }] });
-  return "echo: " + body;
+  return "echo: " + body + got;
 }
 function startHook() {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/dl/report.txt") {
+        res.writeHead(200, { "content-type": "text/plain" }).end(REPORT);
+        return;
+      }
       let raw = "";
       req.on("data", (c) => (raw += c));
       req.on("end", () => {
@@ -194,7 +205,9 @@ function startHook() {
             await tool("report_progress", { request_id: data.request_id, text: "working on it", idempotency_key: "p1" });
             await sleep(300);
           }
-          await tool("reply_to_app", { request_id: data.request_id, text: dotReply(data.text) });
+          const out = await dotReply(data.text, data.attachments ?? []);
+          const reply = typeof out === "string" ? { text: out } : out;
+          await tool("reply_to_app", { request_id: data.request_id, ...reply });
         }, 200);
       });
     });
@@ -576,6 +589,87 @@ async function main() {
   const ps = evs.find((e) => e.data.delta?.type === "input_json_delta");
   const psCommand = ps ? JSON.parse(ps.data.delta.partial_json).command : "";
   check("Anthropic SSE: towery send via PowerShell here-string", psCommand === "@'\nhi from dots\n'@ | towery send --reply-to 5 -", psCommand);
+
+  console.log("Attachments");
+  const waitReply = (requestId) =>
+    waitFor(async () => {
+      const r = await api("GET", `/api/messages/${requestId}`);
+      return r.data?.reply ? r.data : null;
+    });
+  const up = await fetch(BASE + "/api/files?name=hello.txt", { method: "POST", headers: { ...bearer, "content-type": "text/plain" }, body: "HELLO-FILE" });
+  const upBody = await up.json();
+  check("upload a file (API)", up.status === 201 && /^file_[a-f0-9]{32}$/.test(upBody.file_id) && upBody.name === "hello.txt", upBody);
+  check("signed download works without the API key", (await (await fetch(upBody.download_url)).text()) === "HELLO-FILE");
+  check("tampered download link rejected", (await fetch(upBody.download_url.replace(/s=[^&]+/, "s=AAAA"))).status === 403);
+  check("API download with the key", (await (await fetch(`${BASE}/api/files/${upBody.file_id}`, { headers: bearer })).text()) === "HELLO-FILE");
+  a = await api("POST", "/api/messages", { text: "file test", attachments: [upBody.file_id] });
+  let msg = await waitReply(a.data.request_id);
+  check("dots downloads the attachment from the event", msg?.reply === "echo: file test [got hello.txt: HELLO-FILE]" && msg.attachments?.[0]?.file_id === upBody.file_id, msg);
+  a = await api("POST", "/api/messages", { text: "send me a file" });
+  msg = await waitReply(a.data.request_id);
+  const replyFile = msg?.reply_attachments?.[0];
+  check("dots' reply attachment is stored and downloadable", replyFile?.name === "report.txt" && (await (await fetch(replyFile.download_url)).text()) === REPORT, msg);
+  a = await api("POST", "/api/messages", { text: "x", attachments: ["file_" + "0".repeat(32)] });
+  check("unknown attachment rejected", a.status === 422, a.data);
+
+  const png = Buffer.from("IMG-BYTES").toString("base64");
+  c = await postJson(
+    "/v1/chat/completions",
+    { model: "dots", messages: [{ role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: `data:image/png;base64,${png}` } }] }] },
+    bearer,
+  );
+  body = await c.json();
+  check("Chat: an image becomes an attachment for dots", body.choices?.[0]?.message?.content === "echo: look [got attachment-1.png: IMG-BYTES]", body);
+  c = await postJson(
+    "/v1/messages",
+    { model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: png } }] }] },
+    anthropicHeaders,
+  );
+  body = await c.json();
+  check("Anthropic: an image-only message works", (body.content?.[0]?.text ?? "").includes("[got attachment-1.png: IMG-BYTES]"), body);
+  c = await postJson("/v1/chat/completions", { model: "dots", messages: [{ role: "user", content: "send me a file" }] }, bearer);
+  body = await c.json();
+  const link = /\[report\.txt\]\((http[^)]+)\)/.exec(body.choices?.[0]?.message?.content ?? "")?.[1];
+  check("Chat: dots' file comes back as a download link", !!link && (await (await fetch(link)).text()) === REPORT, body);
+
+  // Towery: an attachment Towery saved locally is uploaded by the agent, then reaches dots.
+  before = receivedTexts.length;
+  let hist = [
+    { role: "user", content: notification },
+    readCall,
+    { type: "function_call_output", call_id: readCall?.call_id, output: `msg#7 alice: @dots see the spec\nmsg#7 attachment 1: ${JSON.stringify("C:\\tmp\\spec.txt")}\n` },
+  ];
+  c = await postJson("/v1/responses", { model: "dots", tools: shellTools, input: hist }, bearer);
+  body = await c.json();
+  const upCall = body.output?.[0];
+  const upCmd = upCall?.type === "function_call" ? JSON.parse(upCall.arguments).command : "";
+  check(
+    "Towery attachment -> the agent uploads it (dots not called)",
+    c.headers.get("x-dots-bridge-local") === "towery" && upCmd.includes("/files/upload?") && upCmd.includes("@'C:\\tmp\\spec.txt'") && receivedTexts.length === before,
+    upCmd,
+  );
+  const upUrl = /'(http[^']+\/files\/upload\?[^']+)'/.exec(upCmd)?.[1];
+  const upOut = await (await fetch(upUrl, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: "SPEC-CONTENT" })).text();
+  hist = [...hist, upCall, { type: "function_call_output", call_id: upCall?.call_id, output: upOut }];
+  c = await postJson("/v1/responses", { model: "dots", tools: shellTools, input: hist }, bearer);
+  body = await c.json();
+  const sendWithFile = body.output?.[0]?.type === "function_call" ? JSON.parse(body.output[0].arguments).command : "";
+  check(
+    "dots gets Towery's file; its reply goes to towery send",
+    receivedTexts.at(-1).includes("spec.txt (attached to this message as a file)") && sendWithFile.startsWith("towery send") && sendWithFile.includes("[got spec.txt: SPEC-CONTENT]"),
+    sendWithFile + "\n" + receivedTexts.at(-1),
+  );
+  // Towery: a file dots sends is downloaded by the agent and posted with --attach.
+  hist = [{ role: "user", content: notification }, readCall, { type: "function_call_output", call_id: readCall?.call_id, output: "msg#8 alice: @dots send me a file\n" }];
+  c = await postJson("/v1/responses", { model: "dots", tools: shellTools, input: hist }, bearer);
+  body = await c.json();
+  const attachCmd = body.output?.[0]?.type === "function_call" ? JSON.parse(body.output[0].arguments).command : "";
+  const fileUrl = /curl -fsSL -o "\$d\/report\.txt" '(http[^']+)'/.exec(attachCmd)?.[1];
+  check(
+    "dots' file -> the agent downloads it and runs towery send --attach",
+    !!fileUrl && attachCmd.includes(`towery send --attach "$d/report.txt" - <<'DOTS_BRIDGE_EOF'\nhere is the file`) && (await (await fetch(fileUrl)).text()) === REPORT,
+    attachCmd,
+  );
   behaviour = "progress-reply";
 
   // Optional: run an external client (e.g. test/sdk_check.py) while this script plays dots.

@@ -58,6 +58,9 @@ export const INSTRUCTIONS =
   "Use reply_to_app for responses to application requests so they remain " +
   "correlated. Give each new proactive message a unique idempotency_key " +
   "and reuse that key when retrying the same message. " +
+  "Events and get_message may list attachments, each with a temporary download_url: " +
+  "download them promptly (files are kept for 10 minutes) to read them. To send files " +
+  "back, pass them in the attachments field of reply_to_app or send_to_app. " +
   "Continue to apply the owner's normal approval requirements.";
 
 const READ_ONLY = { openWorldHint: false, readOnlyHint: true };
@@ -78,8 +81,28 @@ interface ToolDef {
     required?: string[];
   };
   outputSchema: Record<string, unknown>;
-  call: (bridge: DotsBridge, args: Record<string, unknown>) => unknown | Promise<unknown>;
+  /** Input fields ChatGPT fills with files (Apps SDK `openai/fileParams`). */
+  fileParams?: string[];
+  call: (bridge: DotsBridge, args: Record<string, unknown>, base: string) => unknown | Promise<unknown>;
 }
+
+/** The file object ChatGPT passes for an `openai/fileParams` field. */
+const openAIFileSchema = {
+  type: "object",
+  properties: {
+    download_url: { type: "string" },
+    file_id: { type: "string" },
+    mime_type: { type: "string" },
+    file_name: { type: "string" },
+  },
+  required: ["download_url", "file_id"],
+};
+const attachmentsSchema = {
+  type: "array",
+  items: openAIFileSchema,
+  maxItems: 10,
+  description: "Files to send to the application with this message (images, documents, any file up to 20 MiB each).",
+};
 
 const TOOLS: ToolDef[] = [
   {
@@ -95,7 +118,9 @@ const TOOLS: ToolDef[] = [
   {
     name: "get_message",
     title: "Get Message",
-    description: "Read a bridge request by request_id, including its text and metadata.",
+    description:
+      "Read a bridge request by request_id, including its text, metadata and attachments.\n\n" +
+      "Each attachment has a temporary download_url (files are kept for 10 minutes): download it to read the file.",
     scope: "events:read",
     annotations: READ_ONLY,
     inputSchema: {
@@ -105,13 +130,14 @@ const TOOLS: ToolDef[] = [
       required: ["request_id"],
     },
     outputSchema: { additionalProperties: true, type: "object" },
-    call: (bridge, a) => bridge.getMessage(a.request_id as string),
+    call: (bridge, a, base) => bridge.describeMessage(a.request_id as string, base),
   },
   {
     name: "reply_to_app",
     title: "Reply To App",
     description:
-      "Send one final text reply to the application request identified by request_id.\n\n" +
+      "Send one final text reply to the application request identified by request_id,\n" +
+      "optionally with files in attachments.\n\n" +
       "Repeating the same request_id and text succeeds without duplicating the\n" +
       "reply. A different second final reply for the same request is rejected.",
     scope: "messages:reply",
@@ -119,11 +145,12 @@ const TOOLS: ToolDef[] = [
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      properties: { request_id: requestIdSchema, text: textSchema },
+      properties: { request_id: requestIdSchema, text: textSchema, attachments: attachmentsSchema },
       required: ["request_id", "text"],
     },
     outputSchema: { additionalProperties: true, type: "object" },
-    call: (bridge, a) => bridge.replyToApp(a.request_id, a.text),
+    fileParams: ["attachments"],
+    call: async (bridge, a) => bridge.replyToApp(a.request_id, a.text, await bridge.importOpenAIFiles(a.attachments)),
   },
   {
     name: "report_progress",
@@ -203,17 +230,22 @@ const TOOLS: ToolDef[] = [
         },
         channel: { default: "default", maxLength: 128, minLength: 1, pattern: "^[\\w.-]+$", type: "string" },
         metadata: { anyOf: [{ additionalProperties: true, type: "object" }, { type: "null" }], default: null },
+        attachments: attachmentsSchema,
       },
       required: ["text", "idempotency_key"],
     },
     outputSchema: { additionalProperties: true, type: "object" },
-    call: (bridge, a) =>
-      bridge.sendToApp({
-        text: a.text,
-        idempotency_key: a.idempotency_key,
-        channel: a.channel,
-        metadata: a.metadata ?? undefined,
-      }),
+    fileParams: ["attachments"],
+    call: async (bridge, a) =>
+      bridge.sendToApp(
+        {
+          text: a.text,
+          idempotency_key: a.idempotency_key,
+          channel: a.channel,
+          metadata: a.metadata ?? undefined,
+        },
+        await bridge.importOpenAIFiles(a.attachments),
+      ),
   },
 ];
 
@@ -229,7 +261,7 @@ function listTools() {
     inputSchema: t.inputSchema,
     outputSchema: t.outputSchema,
     annotations: t.annotations,
-    _meta: { securitySchemes: securitySchemes(t.scope) },
+    _meta: { securitySchemes: securitySchemes(t.scope), ...(t.fileParams ? { "openai/fileParams": t.fileParams } : {}) },
     securitySchemes: securitySchemes(t.scope),
   }));
 }
@@ -254,6 +286,10 @@ function validateArguments(tool: ToolDef, args: Record<string, unknown>): string
       }
     } else if (key === "metadata" && value !== null && !isObject(value)) {
       problems.push(`${key}: Input should be a valid object or null`);
+    } else if (schema.type === "array") {
+      if (value !== null && (!Array.isArray(value) || value.length > (schema.maxItems as number) || value.some((v) => !isObject(v) || typeof v.download_url !== "string"))) {
+        problems.push(`${key}: Input should be a list of files with download_url`);
+      }
     }
   }
   return problems.length ? `${problems.length} validation error(s) for call[${tool.name}]\n${problems.join("\n")}` : null;
@@ -269,7 +305,7 @@ class RpcError extends Error {
   }
 }
 
-export async function handleMcp(request: Request, bridge: DotsBridge, token: AccessToken): Promise<Response> {
+export async function handleMcp(request: Request, bridge: DotsBridge, token: AccessToken, base: string): Promise<Response> {
   if (request.method === "GET") {
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "POST", "content-type": "text/plain" } });
   }
@@ -340,7 +376,7 @@ export async function handleMcp(request: Request, bridge: DotsBridge, token: Acc
   }
 
   try {
-    const result = await dispatch(method, params, bridge, token, modern);
+    const result = await dispatch(method, params, bridge, token, modern, base);
     if (modern) {
       result.resultType ??= "complete";
       result._meta = { ...(isObject(result._meta) ? result._meta : {}), [SERVER_INFO_KEY]: SERVER_INFO };
@@ -426,6 +462,7 @@ async function dispatch(
   bridge: DotsBridge,
   token: AccessToken,
   modern: boolean,
+  base: string,
 ): Promise<Record<string, unknown>> {
   switch (method) {
     case "initialize": {
@@ -467,7 +504,7 @@ async function dispatch(
       const invalid = validateArguments(tool, args);
       if (invalid) return toolError(invalid);
       try {
-        const result = await tool.call(bridge, args);
+        const result = await tool.call(bridge, args, base);
         return {
           content: [{ type: "text", text: JSON.stringify(result) }],
           isError: false,

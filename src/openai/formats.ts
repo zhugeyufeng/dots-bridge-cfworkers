@@ -10,7 +10,7 @@
 
 import type { ReceivedMessage } from "../store";
 import { isObject } from "../util";
-import { chatChunks, chatCompletion, latestChatText, latestResponseText, ProtocolError, ResponseEventStream, text } from "./protocol";
+import { ATTACHMENTS_ONLY, chatChunks, chatCompletion, latestChatText, latestResponseText, ProtocolError, ResponseEventStream, text } from "./protocol";
 import { argText, outputText, resultsText, textBudget, type ToolCall, type ToolMode, type ToolResult, type ToolSpec } from "./tools";
 
 type Obj = Record<string, unknown>;
@@ -26,6 +26,73 @@ export interface Turn {
   calls?: string[];
   /** Tool results returned in this request. */
   results?: ToolResult[];
+  /** Images and files in the latest user message, stored as attachments for dots. */
+  media?: Media[];
+}
+
+/** One image or file from a client request: inline data, a URL, or plain text. */
+export interface Media {
+  data?: string;
+  url?: string;
+  text?: string;
+  mime?: string;
+  name?: string;
+}
+
+const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
+
+/** Images and files in OpenAI Chat / Responses content parts. */
+function openAIMedia(content: unknown): Media[] {
+  if (!Array.isArray(content)) return [];
+  const out: Media[] = [];
+  for (const p of content) {
+    if (!isObject(p)) continue;
+    if (p.type === "image_url") {
+      const url = isObject(p.image_url) ? str(p.image_url.url) : str(p.image_url);
+      if (url) out.push({ url });
+    } else if (p.type === "input_image") {
+      const url = str(p.image_url) ?? (isObject(p.image_url) ? str(p.image_url.url) : undefined);
+      if (url) out.push({ url });
+    } else if (p.type === "file" && isObject(p.file)) {
+      const data = str(p.file.file_data);
+      if (data) out.push({ data, name: str(p.file.filename) });
+    } else if (p.type === "input_file") {
+      const data = str(p.file_data);
+      const url = str(p.file_url);
+      if (data) out.push({ data, name: str(p.filename) });
+      else if (url) out.push({ url, name: str(p.filename) });
+    }
+  }
+  return out;
+}
+
+/** Images and documents in Anthropic content blocks. */
+function anthropicMedia(content: unknown): Media[] {
+  if (!Array.isArray(content)) return [];
+  const out: Media[] = [];
+  for (const b of content) {
+    if (!isObject(b) || (b.type !== "image" && b.type !== "document") || !isObject(b.source)) continue;
+    const s = b.source;
+    const name = str(b.title);
+    if (s.type === "base64" && str(s.data)) out.push({ data: s.data as string, mime: str(s.media_type), name });
+    else if (s.type === "url" && str(s.url)) out.push({ url: s.url as string, name });
+    else if (s.type === "text" && typeof s.data === "string") out.push({ text: s.data, mime: str(s.media_type) ?? "text/plain", name: name ?? "document.txt" });
+  }
+  return out;
+}
+
+/** inlineData / fileData parts of a Gemini turn. */
+function geminiMedia(parts: unknown): Media[] {
+  if (!Array.isArray(parts)) return [];
+  const out: Media[] = [];
+  for (const p of parts) {
+    if (!isObject(p)) continue;
+    const inline = isObject(p.inlineData) ? p.inlineData : isObject(p.inline_data) ? p.inline_data : null;
+    const file = isObject(p.fileData) ? p.fileData : isObject(p.file_data) ? p.file_data : null;
+    if (inline && str(inline.data)) out.push({ data: inline.data as string, mime: str(inline.mimeType) ?? str(inline.mime_type), name: str(inline.displayName) });
+    else if (file && str(file.fileUri ?? file.file_uri)) out.push({ url: (file.fileUri ?? file.file_uri) as string, mime: str(file.mimeType) ?? str(file.mime_type), name: str(file.displayName) });
+  }
+  return out;
 }
 
 export interface Parsed {
@@ -195,7 +262,8 @@ function chatTurn(payload: Obj, mode: ToolMode): Turn {
   const userText = last >= 0 ? looseText((messages[last] as Obj).content) : null;
   const chain = { userText, calls: [...calls.values()].map((c) => c.args), results };
   if (results.length) return { text: resultsText(userText, results, textBudget(toolList)), tools: toolList, instructions, ...chain };
-  return { text: latestChatText(payload), tools: toolList, instructions, ...chain };
+  const media = last >= 0 ? openAIMedia((messages[last] as Obj).content) : [];
+  return { text: latestChatText(payload), tools: toolList, instructions, ...chain, media };
 }
 
 export function chatFormat(): HttpFormat {
@@ -299,7 +367,8 @@ function responsesTurn(payload: Obj, mode: ToolMode): Turn {
   const userText = last >= 0 ? looseText((items[last] as Obj).content) : null;
   const chain = { userText, calls: [...calls.values()].map((c) => c.args), results };
   if (results.length) return { text: resultsText(userText, results, textBudget(toolList)), tools: toolList, instructions, ...chain };
-  return { text: latestResponseText(payload), tools: toolList, instructions, ...chain };
+  const media = last >= 0 ? openAIMedia((items[last] as Obj).content) : [];
+  return { text: latestResponseText(payload), tools: toolList, instructions, ...chain, media };
 }
 
 export function responsesFormat(): HttpFormat {
@@ -413,12 +482,13 @@ function anthropicTurn(payload: Obj, mode: ToolMode): Turn {
       if (!isObject(m) || m.role !== "assistant" || !Array.isArray(m.content)) continue;
       for (const b of m.content) if (isObject(b) && b.type === "tool_use") calls.set(String(b.id), { name: String(b.name), args: argText(b.input) });
     }
-    const results: ToolResult[] = resultBlocks.map((b) => {
+    const toResult = (b: unknown): ToolResult => {
       const block = b as Obj;
       const call = calls.get(String(block.tool_use_id));
       const output = blockText(block.content).join("\n");
       return { name: call?.name ?? "tool", arguments: call?.args ?? "", output: block.is_error ? "[error] " + output : output };
-    });
+    };
+    const results: ToolResult[] = resultBlocks.map(toResult);
     let original: string | null = null;
     let originalIndex = -1;
     for (let i = last - 1; i >= 0 && original === null; i--) {
@@ -431,19 +501,23 @@ function anthropicTurn(payload: Obj, mode: ToolMode): Turn {
         }
       }
     }
+    // Every tool call and result since the original message (the Towery relay needs earlier read output).
     const chainCalls: string[] = [];
+    const chainResults: ToolResult[] = [];
     for (const m of messages.slice(originalIndex + 1)) {
-      if (isObject(m) && m.role === "assistant" && Array.isArray(m.content)) {
-        for (const b of m.content) if (isObject(b) && b.type === "tool_use") chainCalls.push(argText(b.input));
-      }
+      if (!isObject(m) || !Array.isArray(m.content)) continue;
+      if (m.role === "assistant") for (const b of m.content) if (isObject(b) && b.type === "tool_use") chainCalls.push(argText(b.input));
+      if (m.role === "user") for (const b of m.content) if (isObject(b) && b.type === "tool_result") chainResults.push(toResult(b));
     }
     const extra = plainBlocks(latest!.content).join("\n").trim();
     const body = resultsText(original, results, textBudget(toolList) - (extra ? Math.min(extra.length, 2000) + 40 : 0));
     const text = extra ? `${body}\n\n[The user also wrote]\n${extra.slice(0, 2000)}` : body;
-    return { text, tools: toolList, instructions, userText: original, calls: chainCalls, results };
+    return { text, tools: toolList, instructions, userText: original, calls: chainCalls, results: chainResults };
   }
   const userText = latest ? plainBlocks(latest.content).join("\n") : null;
-  return { text: latestAnthropicText(payload), tools: toolList, instructions, userText, calls: [], results: [] };
+  const media = latest ? anthropicMedia(latest.content) : [];
+  const turnText = media.length && !blockText(latest!.content).join("").trim() ? ATTACHMENTS_ONLY : latestAnthropicText(payload);
+  return { text: turnText, tools: toolList, instructions, userText, calls: [], results: [], media };
 }
 
 const ANTHROPIC_ERRORS: Record<number, string> = {
@@ -628,7 +702,12 @@ export function geminiFormat(model: string, stream: boolean, sseMode: boolean): 
       geminiOptions(payload, mode);
       const system = payload.systemInstruction;
       const instructions = isObject(system) && Array.isArray(system.parts) ? joinInstructions(system.parts.map((p) => (isObject(p) && typeof p.text === "string" ? p.text : ""))) : null;
-      return { model: checkModel(model), turn: { text: latestGeminiText(payload), tools: [], instructions }, stream };
+      const contents = Array.isArray(payload.contents) ? payload.contents : [];
+      const latest = [...contents].reverse().find((c) => isObject(c) && (c.role === undefined || c.role === "user")) as Obj | undefined;
+      const media = latest ? geminiMedia(latest.parts) : [];
+      const hasText = !!latest && Array.isArray(latest.parts) && latest.parts.some((p) => isObject(p) && typeof p.text === "string" && p.text.trim() && !p.thought);
+      const turnText = media.length && !hasText ? ATTACHMENTS_ONLY : latestGeminiText(payload);
+      return { model: checkModel(model), turn: { text: turnText, tools: [], instructions, media }, stream };
     },
     reply: (value, ctx) => chunk(ctx, value, true, value),
     toolReply: unsupported,

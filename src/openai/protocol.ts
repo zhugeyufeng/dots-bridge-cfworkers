@@ -40,16 +40,27 @@ export class ProtocolError extends Error {
   }
 }
 
+/** The text dots receives for a message that has attachments but no text. */
+export const ATTACHMENTS_ONLY = "(The user sent attachments without text; see the attached files.)";
+
+/** Content parts carrying images or files; they become bridge attachments instead of text. */
+export const MEDIA_PARTS = new Set(["image_url", "input_image", "input_file", "file", "image", "document"]);
+
 export function text(content: unknown, param: string): string {
   let value: string;
+  let media = false;
   if (typeof content === "string") value = content;
   else if (Array.isArray(content)) {
     const pieces: string[] = [];
     content.forEach((part, index) => {
       const partParam = `${param}[${index}]`;
       if (!isObject(part)) throw new ProtocolError("Each content part must be a text object.", { param: partParam });
+      if (MEDIA_PARTS.has(String(part.type))) {
+        media = true;
+        return;
+      }
       if (part.type !== "text" && part.type !== "input_text") {
-        throw new ProtocolError("Only text content is supported; image, audio and file inputs are unsupported.", {
+        throw new ProtocolError("Only text, image and file content is supported; audio inputs are unsupported.", {
           param: `${partParam}.type`,
         });
       }
@@ -60,7 +71,10 @@ export function text(content: unknown, param: string): string {
   } else {
     throw new ProtocolError("Content must be a string or a list of text objects.", { param });
   }
-  if (!value.trim()) throw new ProtocolError("The latest user message must contain non-empty text.", { param });
+  if (!value.trim()) {
+    if (media) return ATTACHMENTS_ONLY;
+    throw new ProtocolError("The latest user message must contain non-empty text.", { param });
+  }
   if (value.length > 16000) throw new ProtocolError("The latest user message must not exceed 16000 characters.", { param });
   if (!isWellFormed(value)) throw new ProtocolError("The latest user message must contain valid Unicode text.", { param });
   return value;

@@ -18,7 +18,7 @@ import {
   type Settings,
   type StoredConfig,
 } from "./config";
-import type { Store } from "./store";
+import type { RecentRun, Store } from "./store";
 import { bytesToB64, iso8601, now, safeEqual, sha256Hex, tokenUrlsafe } from "./util";
 
 const COOKIE = "dots_admin";
@@ -78,10 +78,19 @@ td{word-break:break-all}
 .notice{padding:10px 12px;border-radius:8px;margin-bottom:16px}
 .notice.ok{background:var(--ok-bg);color:var(--ok)}.notice.warn{background:var(--warn-bg);color:var(--warn)}
 .notice.err{background:var(--err-bg);color:var(--danger)}
+.badge.ok{background:var(--ok-bg);color:var(--ok)}.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.err{background:var(--err-bg);color:var(--danger)}
+.runs{overflow-x:auto}.runs td,.runs th{white-space:nowrap}.runs td.preview{white-space:normal;min-width:240px;width:100%;color:var(--muted)}
+.stats{display:flex;gap:24px;flex-wrap:wrap;margin:4px 0 12px}.stats div{font-size:13px;color:var(--muted)}
+.stats b{display:block;font-size:20px;color:var(--text);font-variant-numeric:tabular-nums}
 form.inline{display:inline}
 `;
 
 const SCRIPT = `
+for (const t of document.querySelectorAll("time[datetime]")) {
+  const d = new Date(t.getAttribute("datetime"));
+  if (!isNaN(d)) t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+}
 document.addEventListener("submit", (e) => {
   const message = e.target instanceof HTMLElement && e.target.dataset.confirm;
   if (message && !confirm(message)) e.preventDefault();
@@ -362,6 +371,104 @@ function generatedPage(values: Record<string, string>): string {
   );
 }
 
+function duration(seconds: number): string {
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.round(seconds % 60);
+  return m < 60 ? `${m} 分 ${String(s).padStart(2, "0")} 秒` : `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+const timeTag = (t: number) => `<time datetime="${esc(iso8601(t))}">${esc(iso8601(t))}</time>`;
+
+interface RunState {
+  label: string;
+  tone: "ok" | "warn" | "err";
+  detail: string;
+}
+
+function runState(r: RecentRun, t: number): RunState {
+  if (r.replied_at !== null) return { label: "已回复", tone: "ok", detail: "" };
+  if (r.superseded_by) return { label: "已被替代", tone: "warn", detail: `被 ${r.superseded_by.slice(0, 12)}… 取代` };
+  if (r.reply_cancelled) return { label: "已取消", tone: "warn", detail: "" };
+  if (r.delivery_status === "failed") return { label: "投递失败", tone: "err", detail: r.error ?? (r.status_code ? `HTTP ${r.status_code}` : "") };
+  if (r.delivery_status === "cancelled") return { label: "未投递", tone: "err", detail: r.error === "subscription_inactive" ? "没有有效订阅" : (r.error ?? "") };
+  if (r.expires_at <= t) return { label: "超时未回复", tone: "err", detail: "dots 在回复期限内没有回复" };
+  if (r.delivery_status === "queued" || r.delivery_status === "delivering") {
+    return { label: r.attempts > 0 ? "重试投递中" : "等待投递", tone: "warn", detail: r.error ? `上次：${r.error}` : "" };
+  }
+  return { label: r.first_progress_at ? "处理中" : "等待 dots 回复", tone: "warn", detail: "" };
+}
+
+function source(r: RecentRun): string {
+  let metadata: Record<string, unknown> = {};
+  try {
+    metadata = JSON.parse(r.metadata);
+  } catch {
+    /* keep empty */
+  }
+  const protocol = typeof metadata.protocol === "string" ? metadata.protocol : null;
+  const names: Record<string, string> = {
+    "chat.completions": "OpenAI Chat",
+    responses: "OpenAI Responses",
+    "responses.websocket": "Responses WS",
+    "anthropic.messages": "Anthropic",
+    gemini: "Gemini",
+    "gemini.stream": "Gemini",
+  };
+  const label = protocol ? (names[protocol] ?? protocol) : "HTTP API";
+  return r.text.startsWith("[dots-bridge] New message(s) for you from Towery") ? `Towery · ${label}` : label;
+}
+
+/** The last runs with their status and how long dots took, newest first. */
+function runsCard(runs: RecentRun[]): string {
+  const t = now();
+  let html = `<div class="card"><h2>最近运行</h2>`;
+  if (!runs.length) return html + `<p class="muted">还没有任务。</p></div>`;
+
+  const latest = runs[0];
+  const state = runState(latest, t);
+  const elapsed = (latest.replied_at ?? t) - latest.created_at;
+  const summary =
+    state.tone === "ok"
+      ? `最近一次任务正常：${duration(elapsed)}后收到 dots 的回复。`
+      : state.tone === "warn"
+        ? `最近一次任务${state.label}，已等待 ${duration(elapsed)}。`
+        : `最近一次任务异常：${state.label}${state.detail ? `（${state.detail}）` : ""}。`;
+  html += `<div class="notice ${state.tone}">${esc(summary)}</div>`;
+
+  const done = runs.filter((r) => r.replied_at !== null).map((r) => r.replied_at! - r.created_at);
+  const firstProgress = runs.filter((r) => r.first_progress_at !== null).map((r) => r.first_progress_at! - r.created_at);
+  const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  html += `<div class="stats">`;
+  html += `<div><b>${done.length} / ${runs.length}</b>已完成</div>`;
+  html += `<div><b>${done.length ? esc(duration(avg(done))) : "—"}</b>平均耗时</div>`;
+  html += `<div><b>${done.length ? esc(duration(Math.max(...done))) : "—"}</b>最长耗时</div>`;
+  html += `<div><b>${firstProgress.length ? esc(duration(avg(firstProgress))) : "—"}</b>平均首次进度</div>`;
+  html += `</div>`;
+
+  html += `<div class="runs"><table><tr><th>时间</th><th>来源</th><th>状态</th><th>耗时</th><th>内容</th></tr>`;
+  for (const r of runs) {
+    const s = runState(r, t);
+    const took = r.replied_at !== null ? duration(r.replied_at - r.created_at) : s.tone === "warn" ? `已等 ${duration(t - r.created_at)}` : "—";
+    // Show the task itself, without the notes and tool lists the bridge adds around it.
+    const preview = r.text
+      .split("\n\n---\n[dots-bridge]")[0]
+      .split("\n")
+      .filter((line) => !line.startsWith("[dots-bridge]"))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+    html +=
+      `<tr><td>${timeTag(r.created_at)}</td><td>${esc(source(r))}</td>` +
+      `<td><span class="badge ${s.tone}">${esc(s.label)}</span>${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}</td>` +
+      `<td>${esc(took)}</td><td class="preview">${esc(preview)}</td></tr>`;
+  }
+  html += `</table></div>`;
+  html += `<p class="muted">耗时 = bridge 收到任务到收到 dots 最终回复的时间，基本就是 dots 自己的处理时间。Towery 的读取和发送两步由 bridge 在本机完成，不计入这里。</p></div>`;
+  return html;
+}
+
 function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
   const { env, settings, bridge, configError } = ctx;
   const ok = url.searchParams.get("ok");
@@ -391,6 +498,8 @@ function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     html += `<form method="post" action="/admin/generate"><button type="submit">生成缺失的密钥</button></form>`;
   }
   html += `</div>`;
+
+  if (bridge) html += runsCard(ctx.store.recentRuns(5));
 
   // Connection
   const rows: [string, string][] = [
