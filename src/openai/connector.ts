@@ -79,8 +79,11 @@ function modelOf(payload: Obj, fallback: string): string {
   return model;
 }
 
-function checkOptions(payload: Obj, websocket = false): void {
+function checkOptions(payload: Obj, websocket = false, ignoreTools = false): void {
   if ("n" in payload && payload.n !== 1) throw new ProtocolError("Only n=1 is supported.", { param: "n" });
+  // Agent frameworks attach their own tool definitions to every request. dots cannot
+  // call them, so with ignoreTools the definitions are dropped and dots answers in text.
+  if (ignoreTools) for (const key of ["tools", "functions", "tool_choice", "function_call", "parallel_tool_calls"]) delete payload[key];
   for (const key of ["tools", "functions"]) {
     const v = payload[key];
     if (v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0)) {
@@ -294,7 +297,7 @@ export class OpenAIConnector {
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (declared > MAX_REQUEST_BYTES) throw new ProtocolError("Request body exceeds 300 KiB.", { status: 413 });
       const payload = parseJson(await request.text());
-      checkOptions(payload);
+      checkOptions(payload, false, this.settings.connectorIgnoreTools);
       requestedModel = modelOf(payload, this.settings.connectorModel);
       const text = latestChatText(payload);
       const stream = payload.stream ?? false;
@@ -510,7 +513,7 @@ class ResponsesSession {
       if (type !== "response.create") {
         throw new ProtocolError("Supported events are response.create, dots.subscribe, and dots.push.ack.", { param: "type" });
       }
-      checkOptions(payload, true);
+      checkOptions(payload, true, this.settings.connectorIgnoreTools);
       const model = modelOf(payload, this.settings.connectorModel);
       const text = latestResponseText(payload);
       const streamId = payload.stream_id ?? null;

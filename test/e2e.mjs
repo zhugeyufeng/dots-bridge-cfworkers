@@ -301,6 +301,19 @@ async function main() {
   });
   let body = await c.json();
   check("chat completion (REST)", body.choices?.[0]?.message?.content === "echo: rest hi" && c.headers.get("x-dots-request-id"), body);
+  c = await fetch(BASE + "/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "dots",
+      messages: [{ role: "user", content: "tools hi" }],
+      tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }],
+      tool_choice: "required",
+      parallel_tool_calls: true,
+    }),
+  });
+  body = await c.json();
+  check("client tools are ignored", body.choices?.[0]?.message?.content === "echo: tools hi", body);
 
   behaviour = "progress-reply";
   c = await fetch(BASE + "/v1/chat/completions", {

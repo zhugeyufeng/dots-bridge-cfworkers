@@ -20,6 +20,8 @@ export interface Env {
   CONNECTOR_SUBSCRIPTION_ID?: string;
   CONNECTOR_REPLY_TIMEOUT_SECONDS?: string;
   CONNECTOR_MODEL?: string;
+  /** "false" restores upstream behaviour: reject requests that carry client tools. */
+  CONNECTOR_IGNORE_TOOLS?: string;
   /** Local development only: accept http:// and loopback webhook callbacks. */
   DEV_ALLOW_INSECURE_CALLBACKS?: string;
 }
@@ -41,6 +43,7 @@ export interface Settings {
   connectorSubscriptionId: string | null;
   connectorReplyTimeout: number;
   connectorModel: string;
+  connectorIgnoreTools: boolean;
   allowInsecureCallbacks: boolean;
 }
 
@@ -157,6 +160,7 @@ export function loadSettings(env: Env, stored: StoredConfig = {}): Settings {
     connectorSubscriptionId: env.CONNECTOR_SUBSCRIPTION_ID || null,
     connectorReplyTimeout: num(env.CONNECTOR_REPLY_TIMEOUT_SECONDS, 600, 0, 86400, "CONNECTOR_REPLY_TIMEOUT_SECONDS"),
     connectorModel: model,
+    connectorIgnoreTools: (env.CONNECTOR_IGNORE_TOOLS ?? "true").toLowerCase() !== "false",
     allowInsecureCallbacks: (env.DEV_ALLOW_INSECURE_CALLBACKS ?? "").toLowerCase() === "true",
   };
 }

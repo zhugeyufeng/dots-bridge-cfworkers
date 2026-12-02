@@ -177,6 +177,7 @@ Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同�
 | connector `--reply-timeout` | `CONNECTOR_REPLY_TIMEOUT_SECONDS` | `600` | |
 | — | `CONNECTOR_ENABLED` | `true` | 设为 `false` 关闭 `/v1/*` |
 | — | `CONNECTOR_MODEL` | `dots` | `/v1/models` 返回的模型名 |
+| — | `CONNECTOR_IGNORE_TOOLS` | `true` | 忽略客户端请求里的 `tools` / `tool_choice` 等（智能体框架通常每次都会带），dots 以纯文本回复；设为 `false` 则与上游一致，直接返回 400 |
 
 ### CLI 命令对应
 
