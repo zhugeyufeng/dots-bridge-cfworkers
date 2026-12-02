@@ -86,21 +86,53 @@ export function safeUrl(value: string, { allowQuery = false, origin = false } = 
   return url;
 }
 
-export function loadSettings(env: Env): Settings {
-  const ownerKey = env.OWNER_KEY ?? "";
-  const apiKey = env.API_KEY ?? "";
-  const storageKey = env.STORAGE_KEY ?? "";
-  if (ownerKey.length < 32) throw new ConfigError("OWNER_KEY secret must contain at least 32 characters");
-  if (apiKey.length < 32) throw new ConfigError("API_KEY secret must contain at least 32 characters");
+/** Settings the admin page can store in the Durable Object. Worker secrets/vars take precedence. */
+export const MANAGED = ["OWNER_KEY", "API_KEY", "STORAGE_KEY", "PUBLIC_BASE_URL", "REDIRECT_URI"] as const;
+export type ManagedName = (typeof MANAGED)[number];
+export type StoredConfig = Partial<Record<ManagedName, string>>;
+export const GENERATED_KEYS = ["OWNER_KEY", "API_KEY", "STORAGE_KEY"] as const;
+
+/** Effective value and where it came from. */
+export function resolve(env: Env, stored: StoredConfig, name: ManagedName): { value: string; source: "secret" | "admin" | "none" } {
+  const fromEnv = (env[name] ?? "").trim();
+  if (fromEnv) return { value: fromEnv, source: "secret" };
+  const fromStore = (stored[name] ?? "").trim();
+  if (fromStore) return { value: fromStore, source: "admin" };
+  return { value: "", source: "none" };
+}
+
+/** Keys that are neither set as secrets nor generated yet; non-empty means setup is required. */
+export function missingKeys(env: Env, stored: StoredConfig): string[] {
+  return GENERATED_KEYS.filter((name) => !resolve(env, stored, name).value);
+}
+
+export function validateStorageKey(value: string): void {
+  let bytes = 0;
+  try {
+    bytes = atob(value.replace(/-/g, "+").replace(/_/g, "/")).length;
+  } catch {
+    throw new ConfigError("STORAGE_KEY must be base64");
+  }
+  if (bytes !== 32) throw new ConfigError("STORAGE_KEY must decode to 32 bytes");
+}
+
+export function loadSettings(env: Env, stored: StoredConfig = {}): Settings {
+  const ownerKey = resolve(env, stored, "OWNER_KEY").value;
+  const apiKey = resolve(env, stored, "API_KEY").value;
+  const storageKey = resolve(env, stored, "STORAGE_KEY").value;
+  if (ownerKey.length < 32) throw new ConfigError("OWNER_KEY must contain at least 32 characters (open /admin to generate keys)");
+  if (apiKey.length < 32) throw new ConfigError("API_KEY must contain at least 32 characters (open /admin to generate keys)");
   if (ownerKey === apiKey) throw new ConfigError("Use separate OWNER_KEY and API_KEY values");
-  if (!storageKey) throw new ConfigError("STORAGE_KEY secret is required");
+  if (!storageKey) throw new ConfigError("STORAGE_KEY is required (open /admin to generate keys)");
+  validateStorageKey(storageKey);
   let publicBaseUrl: string | null = null;
-  if (env.PUBLIC_BASE_URL) {
-    const raw = env.PUBLIC_BASE_URL.replace(/\/+$/, "");
+  const base = resolve(env, stored, "PUBLIC_BASE_URL").value;
+  if (base) {
+    const raw = base.replace(/\/+$/, "");
     safeUrl(raw, { origin: true });
     publicBaseUrl = raw;
   }
-  let redirectUri: string | null = env.REDIRECT_URI || null;
+  const redirectUri: string | null = resolve(env, stored, "REDIRECT_URI").value || null;
   if (redirectUri) safeUrl(redirectUri, { allowQuery: true });
   const clientId = (env.CLIENT_ID ?? "dots-bridge").trim() || "dots-bridge";
   const ownerUserId = (env.OWNER_USER_ID ?? "owner").trim() || "owner";

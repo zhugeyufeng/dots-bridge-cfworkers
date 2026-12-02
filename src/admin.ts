@@ -1,0 +1,471 @@
+/**
+ * Admin pages at /admin: first-run key generation, owner-key login, and a dashboard
+ * for connection details, URLs, key rotation, subscriptions and maintenance.
+ *
+ * Keys generated here are stored in the Durable Object's SQLite database. Values set
+ * as Worker secrets/vars always take precedence and are shown read-only.
+ */
+
+import type { DotsBridge } from "./bridge";
+import {
+  ConfigError,
+  type Env,
+  GENERATED_KEYS,
+  type ManagedName,
+  missingKeys,
+  resolve,
+  safeUrl,
+  type Settings,
+  type StoredConfig,
+} from "./config";
+import type { Store } from "./store";
+import { bytesToB64, iso8601, now, safeEqual, sha256Hex, tokenUrlsafe } from "./util";
+
+const COOKIE = "dots_admin";
+const SESSION_TTL = 12 * 3600;
+
+export interface AdminContext {
+  env: Env;
+  store: Store;
+  settings: Settings | null;
+  bridge: DotsBridge | null;
+  configError: string | null;
+  refresh: () => { settings: Settings | null; bridge: DotsBridge | null; configError: string | null };
+  revokeAll: (request: Request) => void;
+}
+
+function esc(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#x27;" })[c]!);
+}
+
+function generateValue(name: (typeof GENERATED_KEYS)[number]): string {
+  if (name === "STORAGE_KEY") return bytesToB64(crypto.getRandomValues(new Uint8Array(32)));
+  return tokenUrlsafe(32);
+}
+
+const STYLE = `
+:root{--bg:#f6f7f9;--card:#fff;--text:#1b1f24;--muted:#5d6672;--border:#dde1e6;--accent:#2f6fde;--accent-text:#fff;
+--danger:#c43c3c;--ok-bg:#e7f5ec;--ok:#1d7a43;--warn-bg:#fff5e0;--warn:#8a5a00;--err-bg:#fdeaea;--code:#eef1f4}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#111418;--card:#1a1e24;--text:#e6e9ed;--muted:#9aa4b1;
+--border:#2c323a;--accent:#5b8ff0;--accent-text:#0b0d10;--danger:#ef6b6b;--ok-bg:#16301f;--ok:#6fd39a;--warn-bg:#33280f;--warn:#f0c060;
+--err-bg:#3a1a1a;--code:#232931}}
+:root[data-theme="dark"]{--bg:#111418;--card:#1a1e24;--text:#e6e9ed;--muted:#9aa4b1;--border:#2c323a;--accent:#5b8ff0;--accent-text:#0b0d10;
+--danger:#ef6b6b;--ok-bg:#16301f;--ok:#6fd39a;--warn-bg:#33280f;--warn:#f0c060;--err-bg:#3a1a1a;--code:#232931}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+h1{font-size:22px;margin:0}h2{font-size:17px;margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px;margin-bottom:16px}
+.muted{color:var(--muted);font-size:13px}
+label{display:block;font-weight:600;margin:12px 0 4px}
+input[type=text],input[type=password],input[type=url],input[type=number]{width:100%;padding:9px 10px;border:1px solid var(--border);
+border-radius:7px;background:var(--bg);color:var(--text);font:inherit}
+input[disabled]{opacity:.7}
+button{font:inherit;padding:8px 14px;border-radius:7px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-text);cursor:pointer}
+button.secondary{background:transparent;color:var(--accent)}
+button.danger{background:transparent;border-color:var(--danger);color:var(--danger)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}
+.secret{display:flex;gap:6px;align-items:center;margin:4px 0 8px}
+.secret input{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{border-top:1px solid var(--border);padding:7px 6px;text-align:left;vertical-align:top}
+th{width:38%;color:var(--muted);font-weight:500}
+td{word-break:break-all}
+.badge{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;background:var(--code);color:var(--muted);font-weight:500}
+.notice{padding:10px 12px;border-radius:8px;margin-bottom:16px}
+.notice.ok{background:var(--ok-bg);color:var(--ok)}.notice.warn{background:var(--warn-bg);color:var(--warn)}
+.notice.err{background:var(--err-bg);color:var(--danger)}
+form.inline{display:inline}
+`;
+
+const SCRIPT = `
+document.addEventListener("submit", (e) => {
+  const message = e.target instanceof HTMLElement && e.target.dataset.confirm;
+  if (message && !confirm(message)) e.preventDefault();
+});
+document.addEventListener("click", async (e) => {
+  const t = e.target;
+  if (!(t instanceof HTMLElement)) return;
+  const id = t.dataset.copy || t.dataset.reveal;
+  if (!id) return;
+  const input = document.getElementById(id);
+  if (!input) return;
+  if (t.dataset.reveal) {
+    input.type = input.type === "password" ? "text" : "password";
+    t.textContent = input.type === "password" ? "显示" : "隐藏";
+  } else {
+    try { await navigator.clipboard.writeText(input.value); t.textContent = "已复制"; }
+    catch { input.type = "text"; input.select(); }
+    setTimeout(() => (t.textContent = "复制"), 1500);
+  }
+});
+`;
+
+function page(title: string, body: string, init: ResponseInit & { headers?: Record<string, string> } = {}): Response {
+  const nonce = tokenUrlsafe(16);
+  const html =
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>` +
+    `<style nonce="${nonce}">${STYLE}</style></head><body><main>${body}</main>` +
+    `<script nonce="${nonce}">${SCRIPT}</script></body></html>`;
+  return new Response(html, {
+    status: init.status ?? 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "same-origin",
+      "Content-Security-Policy":
+        `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; ` +
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      ...(init.headers ?? {}),
+    },
+  });
+}
+
+function secretField(id: string, value: string, visible = false): string {
+  return (
+    `<div class="secret"><input id="${id}" type="${visible ? "text" : "password"}" value="${esc(value)}" readonly>` +
+    `<button type="button" class="secondary" data-reveal="${id}">${visible ? "隐藏" : "显示"}</button>` +
+    `<button type="button" class="secondary" data-copy="${id}">复制</button></div>`
+  );
+}
+
+function copyField(id: string, value: string): string {
+  return `<div class="secret"><input id="${id}" type="text" value="${esc(value)}" readonly><button type="button" class="secondary" data-copy="${id}">复制</button></div>`;
+}
+
+function redirect(location: string, headers: Record<string, string> = {}): Response {
+  return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store", ...headers } });
+}
+
+function sourceBadge(source: "secret" | "admin" | "none"): string {
+  return `<span class="badge">${source === "secret" ? "Worker Secret / 变量" : source === "admin" ? "管理页面" : "未设置"}</span>`;
+}
+
+// ----- sessions -----
+
+function cookieValue(request: Request): string {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === COOKIE) return v.join("=");
+  }
+  return "";
+}
+
+async function sessionValid(store: Store, request: Request): Promise<boolean> {
+  const token = cookieValue(request);
+  if (!token) return false;
+  const digest = await sha256Hex(token);
+  store.run("DELETE FROM admin_sessions WHERE expires_at <= ?", now());
+  return !!store.first("SELECT 1 FROM admin_sessions WHERE token_hash=?", digest);
+}
+
+async function newSession(store: Store, request: Request): Promise<string> {
+  const token = tokenUrlsafe(32);
+  store.run("INSERT INTO admin_sessions VALUES (?, ?)", await sha256Hex(token), now() + SESSION_TTL);
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${COOKIE}=${token}; HttpOnly; Max-Age=${SESSION_TTL}; Path=/admin; SameSite=Strict${secure}`;
+}
+
+function clearCookie(request: Request): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${COOKIE}=; HttpOnly; Max-Age=0; Path=/admin; SameSite=Strict${secure}`;
+}
+
+async function readForm(request: Request): Promise<URLSearchParams | null> {
+  const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type !== "application/x-www-form-urlencoded") return null;
+  const text = await request.text();
+  if (text.length > 16384) return null;
+  return new URLSearchParams(text);
+}
+
+// ----- handler -----
+
+export async function handleAdmin(request: Request, url: URL, ctx: AdminContext): Promise<Response> {
+  const { env, store } = ctx;
+  const stored = store.storedConfig() as StoredConfig;
+  const path = url.pathname.replace(/\/+$/, "") || "/admin";
+  const method = request.method;
+  const ownerKey = resolve(env, stored, "OWNER_KEY").value;
+  const unclaimed = !ownerKey;
+
+  if (method === "POST") {
+    const origin = request.headers.get("origin");
+    if (origin !== url.origin) return page("请求被拒绝", `<div class="notice err">请求来源无效。</div>`, { status: 403 });
+  } else if (method !== "GET") {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  // First run: nobody owns this bridge yet. The first visitor generates the keys.
+  if (unclaimed) {
+    if (path === "/admin/setup" && method === "POST") return setup(request, ctx);
+    return page("初始化 dots-bridge", setupPage(missingKeys(env, stored)));
+  }
+
+  if (path === "/admin/login" && method === "POST") {
+    const form = await readForm(request);
+    if (form && (await safeEqual(form.get("owner_key") ?? "", ownerKey))) {
+      return redirect("/admin", { "Set-Cookie": await newSession(store, request) });
+    }
+    return page("登录", loginPage("所有者密钥不正确。"), { status: 403 });
+  }
+
+  if (!(await sessionValid(store, request))) {
+    if (method === "POST") return redirect("/admin");
+    return page("登录", loginPage());
+  }
+
+  if (method === "GET") {
+    if (path !== "/admin") return redirect("/admin");
+    return page("dots-bridge 管理", dashboard(url, ctx, stored));
+  }
+
+  const form = (await readForm(request)) ?? new URLSearchParams();
+  switch (path) {
+    case "/admin/logout": {
+      const token = cookieValue(request);
+      if (token) store.run("DELETE FROM admin_sessions WHERE token_hash=?", await sha256Hex(token));
+      return redirect("/admin", { "Set-Cookie": clearCookie(request) });
+    }
+    case "/admin/settings": {
+      const updates: Record<string, string | null> = {};
+      try {
+        for (const name of ["PUBLIC_BASE_URL", "REDIRECT_URI"] as const) {
+          if (!form.has(name) || resolve(env, {}, name).source === "secret") continue;
+          let value = (form.get(name) ?? "").trim();
+          if (name === "PUBLIC_BASE_URL" && value) {
+            value = value.replace(/\/+$/, "");
+            safeUrl(value, { origin: true });
+          }
+          if (name === "REDIRECT_URI" && value) safeUrl(value, { allowQuery: true });
+          updates[name] = value || null;
+        }
+      } catch (error) {
+        const message = error instanceof ConfigError ? error.message : "Invalid URL";
+        return redirect("/admin?err=" + encodeURIComponent(message));
+      }
+      store.setStoredConfig(updates);
+      ctx.refresh();
+      return redirect("/admin?ok=" + encodeURIComponent("设置已保存。"));
+    }
+    case "/admin/generate": {
+      const missing = missingKeys(env, stored);
+      const values: Record<string, string> = {};
+      for (const name of missing) values[name] = generateValue(name as (typeof GENERATED_KEYS)[number]);
+      store.setStoredConfig(values);
+      ctx.refresh();
+      return page("已生成密钥", generatedPage(values));
+    }
+    case "/admin/rotate": {
+      const which = form.get("key");
+      if (which !== "API_KEY" && which !== "OWNER_KEY") return redirect("/admin");
+      if (resolve(env, {}, which).source === "secret") {
+        return redirect("/admin?err=" + encodeURIComponent(`${which} 由 Worker Secret 设置，请用 wrangler secret put 修改。`));
+      }
+      const value = generateValue(which);
+      store.setStoredConfig({ [which]: value });
+      let cookie: string | undefined;
+      if (which === "OWNER_KEY") {
+        store.run("DELETE FROM admin_sessions");
+        cookie = await newSession(store, request);
+      }
+      ctx.refresh();
+      return page("已重新生成", generatedPage({ [which]: value }), cookie ? { headers: { "Set-Cookie": cookie } } : {});
+    }
+    case "/admin/prune": {
+      const days = Number(form.get("days") ?? "30");
+      if (!ctx.bridge || !Number.isFinite(days) || days < 0) return redirect("/admin?err=" + encodeURIComponent("天数无效。"));
+      const deleted = store.prune(now() - days * 86400);
+      return redirect("/admin?ok=" + encodeURIComponent(`已删除 ${deleted} 条已结束的请求。`));
+    }
+    case "/admin/revoke": {
+      if (!ctx.bridge) return redirect("/admin");
+      ctx.revokeAll(request);
+      return redirect("/admin?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
+    }
+    case "/admin/unsubscribe": {
+      const id = form.get("id") ?? "";
+      if (ctx.bridge && id) {
+        store.deleteSubscription(id, ctx.bridge.ownerUserId);
+        ctx.bridge.notify();
+      }
+      return redirect("/admin?ok=" + encodeURIComponent("订阅已删除。"));
+    }
+    default:
+      return redirect("/admin");
+  }
+}
+
+async function setup(request: Request, ctx: AdminContext): Promise<Response> {
+  const values: Record<string, string> = {};
+  const claimed = ctx.store.tx(() => {
+    const stored = ctx.store.storedConfig() as StoredConfig;
+    if (resolve(ctx.env, stored, "OWNER_KEY").value) return false; // someone finished setup first
+    for (const name of missingKeys(ctx.env, stored)) {
+      values[name] = generateValue(name as (typeof GENERATED_KEYS)[number]);
+      ctx.store.setMeta("cfg:" + name, values[name]);
+    }
+    return true;
+  });
+  if (!claimed) return redirect("/admin");
+  ctx.refresh();
+  const cookie = await newSession(ctx.store, request);
+  return page("已生成密钥", generatedPage(values), { headers: { "Set-Cookie": cookie } });
+}
+
+// ----- views -----
+
+function setupPage(missing: string[]): string {
+  return (
+    `<header><h1>初始化 dots-bridge</h1></header>` +
+    `<div class="card"><h2>生成密钥</h2>` +
+    `<p>尚未配置所需的密钥：${missing.map((k) => `<code>${esc(k)}</code>`).join("、")}。点击下方按钮会随机生成并保存在本 Worker 的 Durable Object 中。</p>` +
+    `<div class="notice warn">第一个完成初始化的人将成为这个网桥的所有者。部署后请立即完成这一步。` +
+    `生成后页面会显示一次 <code>OWNER_KEY</code>，它是登录本页面和 OAuth 同意页的密码，请妥善保存。</div>` +
+    `<form method="post" action="/admin/setup"><button type="submit">生成密钥并完成初始化</button></form>` +
+    `<p class="muted">如果更希望使用 Worker Secret，也可以运行 <code>node scripts/gen-secrets.mjs</code> 并用 <code>npx wrangler secret put</code> 设置；Secret 会优先于此处生成的值。</p>` +
+    `</div>`
+  );
+}
+
+function loginPage(error?: string): string {
+  return (
+    `<header><h1>dots-bridge 管理</h1></header>` +
+    (error ? `<div class="notice err">${esc(error)}</div>` : "") +
+    `<div class="card"><h2>登录</h2><form method="post" action="/admin/login">` +
+    `<label for="owner_key">所有者密钥（OWNER_KEY）</label>` +
+    `<input id="owner_key" name="owner_key" type="password" required autocomplete="current-password">` +
+    `<div class="actions"><button type="submit">登录</button></div></form></div>`
+  );
+}
+
+function generatedPage(values: Record<string, string>): string {
+  const labels: Record<string, string> = {
+    OWNER_KEY: "所有者密钥：登录本页面、在 OAuth 同意页输入",
+    API_KEY: "应用密钥：调用 /api/* 和 /v1/* 时作为 Bearer token",
+    STORAGE_KEY: "存储加密密钥：仅内部使用，无需记录",
+  };
+  const rows = Object.entries(values)
+    .filter(([name]) => name !== "STORAGE_KEY")
+    .map(([name, value]) => `<label>${esc(name)}</label><div class="muted">${esc(labels[name])}</div>${copyField("gen_" + name, value)}`)
+    .join("");
+  const storageNote = "STORAGE_KEY" in values ? `<p class="muted">已同时生成 <code>STORAGE_KEY</code>（内部使用，不显示）。</p>` : "";
+  return (
+    `<header><h1>密钥已生成</h1></header>` +
+    `<div class="notice warn">请立即保存下面的密钥。<code>OWNER_KEY</code> 之后不会再次显示；<code>API_KEY</code> 可以在管理页面查看。</div>` +
+    `<div class="card">${rows || "<p>没有需要生成的密钥。</p>"}${storageNote}` +
+    `<div class="actions"><a href="/admin"><button type="button">我已保存，进入管理页面</button></a></div></div>`
+  );
+}
+
+function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
+  const { env, settings, bridge, configError } = ctx;
+  const ok = url.searchParams.get("ok");
+  const err = url.searchParams.get("err");
+  const baseInfo = resolve(env, stored, "PUBLIC_BASE_URL");
+  const redirectInfo = resolve(env, stored, "REDIRECT_URI");
+  const apiInfo = resolve(env, stored, "API_KEY");
+  const ownerInfo = resolve(env, stored, "OWNER_KEY");
+  const base = (baseInfo.value || url.origin).replace(/\/+$/, "");
+  const missing = missingKeys(env, stored);
+  const clientId = settings?.clientId ?? env.CLIENT_ID ?? "dots-bridge";
+
+  let html = `<header><h1>dots-bridge 管理</h1><form class="inline" method="post" action="/admin/logout"><button class="secondary" type="submit">退出登录</button></form></header>`;
+  if (ok) html += `<div class="notice ok">${esc(ok)}</div>`;
+  if (err) html += `<div class="notice err">${esc(err)}</div>`;
+
+  // Status
+  const todo: string[] = [];
+  if (missing.length) todo.push(`缺少密钥：${missing.join("、")}`);
+  if (!redirectInfo.value) todo.push("尚未设置 REDIRECT_URI（OAuth 回调地址），dots 无法完成连接");
+  if (!baseInfo.value) todo.push(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`);
+  html += `<div class="card"><h2>状态</h2>`;
+  if (configError) html += `<div class="notice err">配置错误：${esc(configError)}</div>`;
+  else html += `<div class="notice ok">网桥运行正常。</div>`;
+  if (todo.length) html += `<ul>${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
+  if (missing.length) {
+    html += `<form method="post" action="/admin/generate"><button type="submit">生成缺失的密钥</button></form>`;
+  }
+  html += `</div>`;
+
+  // Connection
+  const rows: [string, string][] = [
+    ["MCP URL", `${base}/mcp`],
+    ["OAuth client", "Predefined / manually registered"],
+    ["Client ID", clientId],
+    ["Client secret", "留空"],
+    ["Token endpoint authentication method", "none"],
+    ["Scopes", "events:read messages:reply"],
+    ["Authorization URL", `${base}/authorize`],
+    ["Token URL", `${base}/token`],
+    ["Authorization server base URL", base],
+    ["Resource identifier", `${base}/mcp`],
+  ];
+  html +=
+    `<div class="card"><h2>在 dots 中注册插件</h2>` +
+    `<p class="muted">在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。</p>` +
+    `<table>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join("")}</table></div>`;
+
+  // Settings
+  const field = (name: ManagedName, label: string, info: { value: string; source: "secret" | "admin" | "none" }, placeholder: string, help: string) =>
+    `<label for="${name}">${label} ${sourceBadge(info.source)}</label>` +
+    `<input id="${name}" name="${name}" type="url" value="${esc(info.value)}" placeholder="${esc(placeholder)}"${info.source === "secret" ? " disabled" : ""}>` +
+    `<div class="muted">${help}</div>`;
+  html +=
+    `<div class="card"><h2>地址设置</h2><form method="post" action="/admin/settings">` +
+    field("PUBLIC_BASE_URL", "公网地址 PUBLIC_BASE_URL", baseInfo, url.origin, `不带路径的 HTTPS origin。留空则使用每个请求的来源，例如 <code>${esc(url.origin)}</code>。`) +
+    field("REDIRECT_URI", "OAuth 回调地址 REDIRECT_URI", redirectInfo, "https://chatgpt.com/…", "在 dots 注册插件时界面显示的回调 URL，需完全一致。") +
+    `<div class="actions"><button type="submit">保存</button></div></form></div>`;
+
+  // Keys
+  html += `<div class="card"><h2>密钥</h2>`;
+  html += `<label>API_KEY ${sourceBadge(apiInfo.source)}</label><div class="muted">应用调用 /api/* 与 OpenAI 兼容接口 /v1/* 时使用：<code>Authorization: Bearer &lt;API_KEY&gt;</code></div>`;
+  html += apiInfo.value ? secretField("api_key", apiInfo.value) : `<p class="muted">未设置</p>`;
+  html += `<label>OWNER_KEY ${sourceBadge(ownerInfo.source)}</label><div class="muted">登录本页面以及 OAuth 同意页使用。不在此显示。</div>`;
+  html += `<label>STORAGE_KEY ${sourceBadge(resolve(env, stored, "STORAGE_KEY").source)}</label><div class="muted">加密已存储的 Webhook 回调信息。更换会导致已保存的订阅无法解密，因此不提供重新生成。</div>`;
+  html += `<div class="actions">`;
+  if (apiInfo.source === "admin") {
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 API_KEY 立即失效，确定？"><input type="hidden" name="key" value="API_KEY"><button class="secondary" type="submit">重新生成 API_KEY</button></form>`;
+  }
+  if (ownerInfo.source === "admin") {
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 OWNER_KEY 立即失效，其他已登录会话会退出，确定？"><input type="hidden" name="key" value="OWNER_KEY"><button class="secondary" type="submit">重新生成 OWNER_KEY</button></form>`;
+  }
+  html += `</div><p class="muted">重新生成 API_KEY 后，所有应用都需要换用新密钥；来源为 Worker Secret 的密钥请用 <code>npx wrangler secret put</code> 修改。</p></div>`;
+
+  // Subscriptions
+  html += `<div class="card"><h2>订阅</h2>`;
+  if (!bridge) html += `<p class="muted">完成配置后显示。</p>`;
+  else {
+    const subs = bridge.listSubscriptions() as { id: string; channel: string; expires_at: string }[];
+    if (!subs.length) {
+      html += `<p class="muted">暂无有效订阅。连接插件后，请让 dot 订阅 <code>app.message.created</code>（channel="default"）。</p>`;
+    } else {
+      html += `<table><tr><th>ID / 频道</th><td>到期时间</td></tr>`;
+      for (const s of subs) {
+        html +=
+          `<tr><th><span class="mono">${esc(s.id.slice(0, 16))}…</span><br>${esc(s.channel)}</th>` +
+          `<td>${esc(s.expires_at)} <form class="inline" method="post" action="/admin/unsubscribe" data-confirm="确定删除这个订阅？未投递的请求会被取消。"><input type="hidden" name="id" value="${esc(s.id)}">` +
+          `<button class="danger" type="submit">删除</button></form></td></tr>`;
+      }
+      html += `</table>`;
+    }
+    const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
+    html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${esc(iso8601(now()))}</p>`;
+  }
+  html += `</div>`;
+
+  // Maintenance
+  if (bridge) {
+    html +=
+      `<div class="card"><h2>维护</h2>` +
+      `<form method="post" action="/admin/prune"><label for="days">清理已结束且过期超过 N 天的请求（不影响已接收消息和消费者位置）</label>` +
+      `<div class="row"><input id="days" name="days" type="number" min="0" value="30"><button class="secondary" type="submit">清理</button></div></form>` +
+      `<div class="actions"><form class="inline" method="post" action="/admin/revoke" data-confirm="确定撤销全部 OAuth 凭据和订阅？之后需要在 dots 中重新连接。"><button class="danger" type="submit">撤销全部 OAuth 凭据和订阅</button></form></div>` +
+      `</div>`;
+  }
+  return html;
+}

@@ -45,6 +45,8 @@ const SCHEMA = [
     WHERE kind='push'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS received_messages_progress_key
     ON received_messages(request_id, idempotency_key) WHERE kind='progress'`,
+  // Admin page login sessions (token digests only)
+  `CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL)`,
   // OAuth (upstream auth.py)
   `CREATE TABLE IF NOT EXISTS oauth_pending (
     request_hash TEXT PRIMARY KEY, params TEXT NOT NULL, csrf_hash TEXT, expires_at REAL NOT NULL
@@ -166,6 +168,24 @@ export class Store {
       key,
       value,
     );
+  }
+
+  /** Admin-managed configuration values (stored as bridge_meta rows "cfg:<NAME>"). */
+  storedConfig(): Record<string, string> {
+    const result: Record<string, string> = {};
+    for (const row of this.all<{ key: string; value: string }>("SELECT key, value FROM bridge_meta WHERE key LIKE 'cfg:%'")) {
+      result[row.key.slice(4)] = row.value;
+    }
+    return result;
+  }
+
+  setStoredConfig(values: Record<string, string | null>): void {
+    this.tx(() => {
+      for (const [name, value] of Object.entries(values)) {
+        if (value === null || value === "") this.run("DELETE FROM bridge_meta WHERE key=?", "cfg:" + name);
+        else this.setMeta("cfg:" + name, value);
+      }
+    });
   }
 
   // ----- subscriptions -----

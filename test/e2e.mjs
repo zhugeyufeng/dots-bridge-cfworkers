@@ -12,12 +12,18 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 
 const BASE = process.env.BRIDGE_URL ?? "http://127.0.0.1:8787";
-const vars = Object.fromEntries(
-  readFileSync(".dev.vars", "utf8")
+const varsFile = process.env.E2E_VARS_FILE ?? ".dev.vars";
+const fileVars = Object.fromEntries(
+  readFileSync(varsFile, "utf8")
     .split(/\r?\n/)
     .filter((l) => l && !l.startsWith("#"))
     .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
 );
+// Keys generated on the admin page can be passed in the environment instead.
+const vars = {
+  ...fileVars,
+  ...Object.fromEntries(["API_KEY", "OWNER_KEY", "REDIRECT_URI"].filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
+};
 const API_KEY = vars.API_KEY;
 const OWNER_KEY = vars.OWNER_KEY;
 const REDIRECT = vars.REDIRECT_URI;

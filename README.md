@@ -64,26 +64,30 @@ npx wrangler deploy
 ```
 
 输出里会有类似 `https://dots-bridge.<你的子域>.workers.dev` 的地址（下文记为 `https://YOUR-WORKER`）。
-此时 `/health` 已可访问，其余接口会返回 `configuration_error`，直到下一步设置好密钥。
+也可以在 Cloudflare 后台连接 GitHub 仓库，由 Workers Builds 自动部署（部署命令 `npx wrangler deploy`）。
 
-### 3. 生成并设置密钥（替代上游 `dots-bridge init`）
+### 3. 打开管理页面，一键生成密钥
 
-```sh
-node scripts/gen-secrets.mjs
-```
+部署后**立即**打开 `https://YOUR-WORKER/admin`：
 
-把打印出的三个值分别存为 Secret：
+1. 首次访问显示“初始化”页面，点击 **生成密钥并完成初始化**。Worker 会随机生成 `OWNER_KEY`、`API_KEY`、`STORAGE_KEY` 并保存在 Durable Object 中。
+2. 页面会显示一次 `OWNER_KEY` 和 `API_KEY`，请保存好。`OWNER_KEY` 是登录管理页面和 OAuth 同意页的密码；`API_KEY` 之后也能在管理页面查看。
+3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面可以：
+   - 查看填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；
+   - 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`，保存后立即生效，无需重新部署；
+   - 查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY`；
+   - 查看和删除订阅、清理旧请求、撤销全部 OAuth 凭据。
 
-```sh
-npx wrangler secret put OWNER_KEY     # 在 OAuth 同意页输入的所有者密钥
-npx wrangler secret put API_KEY       # 应用 / OpenAI 兼容接口使用的 Bearer 密钥
-npx wrangler secret put STORAGE_KEY   # 加密已存储的 Webhook 回调地址与密钥，务必长期保存
-```
+> [!WARNING]
+> 第一个完成初始化的人会成为这个网桥的所有者，所以部署后请马上完成这一步。初始化只能进行一次。
+
+**可选：改用 Worker Secret。** 如果更希望把密钥放在 Cloudflare 的 Secret 中，运行 `node scripts/gen-secrets.mjs`，再用 `npx wrangler secret put OWNER_KEY`（以及 `API_KEY`、`STORAGE_KEY`）设置。
+Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面保存的值，并在管理页面中显示为只读。已经用管理页面初始化后，不要再另设一个不同的 `STORAGE_KEY` Secret，否则已保存的订阅将无法解密。
 
 ### 4. 在 dots 中注册插件
 
-1. 在 [ChatGPT 插件页面](https://chatgpt.com/plugins) 注册自定义 MCP 服务器，MCP URL 填 `https://YOUR-WORKER/mcp`，认证选 OAuth。
-2. 把注册界面显示的 **OAuth 回调 URL** 原样填入 `wrangler.jsonc` 的 `REDIRECT_URI`，同时把 `PUBLIC_BASE_URL` 设为 `https://YOUR-WORKER`，然后再部署一次：`npx wrangler deploy`。
+1. 在 [ChatGPT 插件页面](https://chatgpt.com/plugins) 注册自定义 MCP 服务器，MCP URL 填 `https://YOUR-WORKER/mcp`，认证选 OAuth。管理页面的“在 dots 中注册插件”一栏列出了要填写的全部内容。
+2. 把注册界面显示的 **OAuth 回调 URL** 填到管理页面的 `REDIRECT_URI` 并保存；`PUBLIC_BASE_URL` 建议设为 `https://YOUR-WORKER`。
 3. 按下表完成注册并连接；在同意页输入 `OWNER_KEY`。
 
 | 字段 | 值 |
@@ -152,15 +156,15 @@ Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同�
 
 ## 配置
 
-`bridge.toml` 的字段对应如下（`vars` 在 [wrangler.jsonc](wrangler.jsonc) 中修改，修改后重新 `wrangler deploy`）：
+`bridge.toml` 的字段对应如下。密钥和两个地址可以在管理页面设置；其余 `vars` 在 [wrangler.jsonc](wrangler.jsonc) 中修改，修改后重新 `wrangler deploy`：
 
 | 上游 `bridge.toml` | Workers | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `owner_key` | Secret `OWNER_KEY` | — | 同意页所有者密钥（≥32 字符） |
-| `api_key` | Secret `API_KEY` | — | `/api/*` 与 `/v1/*` 的 Bearer 密钥（≥32 字符） |
-| `storage_key` | Secret `STORAGE_KEY` | — | 32 字节 base64，AES-256-GCM 加密回调信息 |
-| `public_base_url` | `PUBLIC_BASE_URL` | 空＝取请求来源 | 公网 HTTPS origin，不带路径 |
-| `redirect_uri` | `REDIRECT_URI` | 空 | dots 注册界面给出的回调 URL |
+| `owner_key` | 管理页面生成，或 Secret `OWNER_KEY` | — | 同意页所有者密钥（≥32 字符） |
+| `api_key` | 管理页面生成，或 Secret `API_KEY` | — | `/api/*` 与 `/v1/*` 的 Bearer 密钥（≥32 字符） |
+| `storage_key` | 管理页面生成，或 Secret `STORAGE_KEY` | — | 32 字节 base64，AES-256-GCM 加密回调信息 |
+| `public_base_url` | 管理页面，或 `PUBLIC_BASE_URL` | 空＝取请求来源 | 公网 HTTPS origin，不带路径 |
+| `redirect_uri` | 管理页面，或 `REDIRECT_URI` | 空 | dots 注册界面给出的回调 URL |
 | `client_id` | `CLIENT_ID` | `dots-bridge` | |
 | `owner_user_id` | `OWNER_USER_ID` | `owner` | |
 | `subscription_ttl_seconds` | `SUBSCRIPTION_TTL_SECONDS` | `86400` | 订阅默认/最大有效期 |
@@ -178,13 +182,13 @@ Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同�
 
 | 上游 CLI | Workers |
 | --- | --- |
-| `dots-bridge init` | `node scripts/gen-secrets.mjs` + `wrangler secret put` |
+| `dots-bridge init` | 打开 `/admin` 点击生成密钥（或 `node scripts/gen-secrets.mjs` + `wrangler secret put`） |
 | `dots-bridge serve` / `connector openai` | `wrangler deploy`（常驻于 Cloudflare） |
 | `dots-bridge subscriptions` | `GET /api/subscriptions` |
 | `dots-bridge send "..." --wait` | `POST /api/messages`，再 `GET /api/messages/{id}`（或用 Python 客户端 `ask()`） |
 | `dots-bridge get req_...` | `GET /api/messages/{id}` |
-| `dots-bridge prune --days 30` | `POST /api/admin/prune`，body `{"days":30}` |
-| `dots-bridge revoke` | `POST /api/admin/revoke`（撤销全部 OAuth 凭据与订阅） |
+| `dots-bridge prune --days 30` | 管理页面“维护”，或 `POST /api/admin/prune`，body `{"days":30}` |
+| `dots-bridge revoke` | 管理页面“维护”，或 `POST /api/admin/revoke`（撤销全部 OAuth 凭据与订阅） |
 
 两个 `/api/admin/*` 端点是本移植新增的，同样需要 `API_KEY`。
 
@@ -194,6 +198,7 @@ Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同�
 - **加密**：上游用 Fernet，这里用 AES-256-GCM。数据库不能从上游的 SQLite 文件迁移过来，请在 dots 中重新连接和订阅。
 - **connector 合并**：OpenAI 兼容接口与网桥在同一个 Worker、同一个域名下，共用 `API_KEY`，直接调用网桥内部方法（不经过 HTTP）。
 - **时间戳**精度为毫秒（上游为微秒），格式仍是 ISO 8601 UTC。
+- **密钥存放位置**：用管理页面生成时，三个密钥保存在 Durable Object 的 SQLite 中（与数据放在一起）。若希望加密密钥与数据分离，请改用 Worker Secret。
 - **计费提示**：等待中的 REST/SSE 请求和打开的 WebSocket 会让 Durable Object 保持活跃，按 DO 时长计费。长时间挂着的推送 WebSocket 请留意用量。
 
 ## 本地开发与测试
@@ -203,6 +208,16 @@ node scripts/gen-secrets.mjs --dev-vars   # 生成 .dev.vars（已被 .gitignore
 npx wrangler dev --port 8787              # 终端 1
 npm run test:e2e                          # 终端 2
 ```
+
+测试管理页面的首次初始化流程（需要一个**没有** `.dev.vars` 密钥、状态为空的实例）：
+
+```sh
+npx wrangler dev --port 8788 --env-file fresh.env --persist-to <空目录>
+# fresh.env 只包含 REDIRECT_URI=http://127.0.0.1:9999/callback 和 DEV_ALLOW_INSECURE_CALLBACKS=true
+BRIDGE_URL=http://127.0.0.1:8788 node test/admin-e2e.mjs
+```
+
+它会完成初始化、登录、修改地址、重新生成 API_KEY，然后用生成的密钥跑一遍完整的 e2e 测试。
 
 `.dev.vars` 中的 `DEV_ALLOW_INSECURE_CALLBACKS=true` 仅用于本地，允许 `http://127.0.0.1` 的 Webhook 回调；**不要在生产环境设置**。
 

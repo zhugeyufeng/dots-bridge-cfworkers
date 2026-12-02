@@ -9,6 +9,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { DotsBridge, parseMessageInput } from "./bridge";
 import { ConfigError, type Env, loadSettings, type Settings } from "./config";
+import { type AdminContext, handleAdmin } from "./admin";
 import { handleMcp } from "./mcp";
 import { PersonalOAuth } from "./oauth";
 import { OpenAIConnector } from "./openai/connector";
@@ -22,6 +23,7 @@ const MAX_DELIVERIES_PER_ALARM = 50;
 export class BridgeObject extends DurableObject<Env> {
   private settings: Settings | null = null;
   private configError: string | null = null;
+  private configFingerprint = "";
   private store: Store;
   private bridge: DotsBridge | null = null;
   private connector: OpenAIConnector | null = null;
@@ -29,17 +31,37 @@ export class BridgeObject extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new Store(ctx.storage);
+    this.store.initialize();
+    this.refreshSettings();
+  }
+
+  /**
+   * (Re)load settings from Worker secrets/vars plus values saved by the admin page.
+   * Settings are updated in place so long-running waits keep working; the bridge is
+   * only rebuilt when the storage key changes.
+   */
+  private refreshSettings(): void {
+    const stored = this.store.storedConfig();
+    const fingerprint = JSON.stringify(stored);
+    if (fingerprint === this.configFingerprint && (this.settings || this.configError)) return;
+    this.configFingerprint = fingerprint;
     try {
-      this.settings = loadSettings(env);
-      this.bridge = new DotsBridge(
-        this.settings,
-        this.store,
-        makeWebhookPost(this.settings.allowInsecureCallbacks),
-        (at) => this.scheduleDelivery(at),
+      const next = loadSettings(this.env, stored);
+      this.configError = null;
+      if (this.settings && this.bridge && this.settings.storageKey === next.storageKey) {
+        Object.assign(this.settings, next);
+        return;
+      }
+      this.settings = next;
+      this.bridge = new DotsBridge(next, this.store, makeWebhookPost(next.allowInsecureCallbacks), (at) =>
+        this.scheduleDelivery(at),
       );
-      this.connector = new OpenAIConnector(this.bridge, this.settings);
+      this.connector = new OpenAIConnector(this.bridge, next);
     } catch (error) {
       this.configError = error instanceof ConfigError || error instanceof Error ? error.message : "Invalid configuration";
+      this.settings = null;
+      this.bridge = null;
+      this.connector = null;
     }
   }
 
@@ -55,6 +77,7 @@ export class BridgeObject extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    this.refreshSettings();
     if (!this.bridge) return;
     await this.bridge.initialize();
     for (let i = 0; i < MAX_DELIVERIES_PER_ALARM; i++) {
@@ -67,6 +90,22 @@ export class BridgeObject extends DurableObject<Env> {
       }
     }
     await this.reschedule();
+  }
+
+  private adminContext(): AdminContext {
+    return {
+      env: this.env,
+      store: this.store,
+      settings: this.settings,
+      bridge: this.bridge,
+      configError: this.configError,
+      refresh: () => {
+        this.configFingerprint = "";
+        this.refreshSettings();
+        return { settings: this.settings, bridge: this.bridge, configError: this.configError };
+      },
+      revokeAll: (request) => this.oauth(request).revokeAll(),
+    };
   }
 
   private oauth(request: Request): PersonalOAuth {
@@ -87,6 +126,20 @@ export class BridgeObject extends DurableObject<Env> {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/health") return json({ status: "ok" });
+    this.refreshSettings();
+    if (path === "/" && request.method === "GET") {
+      return new Response(null, { status: 302, headers: { Location: "/admin" } });
+    }
+    if (path === "/admin" || path.startsWith("/admin/")) {
+      if (this.bridge) {
+        try {
+          await this.bridge.initialize();
+        } catch (error) {
+          if (!(error instanceof BridgeError)) throw error;
+        }
+      }
+      return handleAdmin(request, url, this.adminContext());
+    }
     if (!this.settings || !this.bridge) {
       return json({ code: "configuration_error", message: this.configError ?? "Invalid configuration" }, 500);
     }
