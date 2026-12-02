@@ -9,18 +9,13 @@ import type { DotsBridge } from "../bridge";
 import type { Settings } from "../config";
 import type { ReceivedMessage } from "../store";
 import { BridgeError, CONSUMER_RE, isObject, json, safeEqual, sha256Hex, uuidHex } from "../util";
-import {
-  chatChunks,
-  chatCompletion,
-  latestChatText,
-  latestResponseText,
-  ProtocolError,
-  ResponseEventStream,
-} from "./protocol";
+import { latestResponseText, ProtocolError, ResponseEventStream } from "./protocol";
 import {
   anthropicCountTokens,
   anthropicError,
   anthropicFormat,
+  chatFormat,
+  checkOptions,
   geminiError,
   geminiFormat,
   geminiModel,
@@ -29,7 +24,11 @@ import {
   type Ctx,
   type HttpFormat,
   type StreamEncoder,
+  type Turn,
 } from "./formats";
+import { MAX_MESSAGE, parseToolCalls, toolPrompt, type ToolSpec } from "./tools";
+
+const MAX_INSTRUCTIONS = 8000;
 
 type Obj = Record<string, unknown>;
 
@@ -90,43 +89,6 @@ function modelOf(payload: Obj, fallback: string): string {
     throw new ProtocolError("model must be a nonempty string of up to 128 characters.", { param: "model" });
   }
   return model;
-}
-
-function checkOptions(payload: Obj, websocket = false, ignoreTools = false): void {
-  if ("n" in payload && payload.n !== 1) throw new ProtocolError("Only n=1 is supported.", { param: "n" });
-  // Agent frameworks attach their own tool definitions to every request. dots cannot
-  // call them, so with ignoreTools the definitions are dropped and dots answers in text.
-  if (ignoreTools) for (const key of ["tools", "functions", "tool_choice", "function_call", "parallel_tool_calls"]) delete payload[key];
-  for (const key of ["tools", "functions"]) {
-    const v = payload[key];
-    if (v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0)) {
-      throw new ProtocolError("Client-supplied tools are not supported.", { param: key });
-    }
-  }
-  for (const key of ["tool_choice", "function_call"]) {
-    const v = payload[key];
-    if (v !== undefined && v !== null && v !== "none" && v !== "auto") {
-      throw new ProtocolError("Client-side tool calling is not supported.", { param: key });
-    }
-  }
-  const modalities = payload.modalities;
-  if (modalities !== undefined && modalities !== null && !(Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "text")) {
-    throw new ProtocolError("Only text output is supported.", { param: "modalities" });
-  }
-  if (payload.audio !== undefined && payload.audio !== null) throw new ProtocolError("Audio output is not supported.", { param: "audio" });
-  const isTextFormat = (v: unknown) => v === undefined || v === null || (isObject(v) && Object.keys(v).length === 1 && v.type === "text");
-  if (!isTextFormat(payload.response_format)) throw new ProtocolError("Structured output is not supported.", { param: "response_format" });
-  const textOptions = payload.text;
-  if (textOptions !== undefined && textOptions !== null) {
-    if (!isObject(textOptions)) throw new ProtocolError("text must be an object.", { param: "text" });
-    if (!isTextFormat(textOptions.format)) throw new ProtocolError("Structured output is not supported.", { param: "text.format" });
-  }
-  if (websocket && payload.background !== undefined && payload.background !== null && payload.background !== false) {
-    throw new ProtocolError("background responses are not supported.", { param: "background" });
-  }
-  if (websocket && payload.generate !== undefined && payload.generate !== null && payload.generate !== true) {
-    throw new ProtocolError("Warmup without generation is not supported.", { param: "generate" });
-  }
 }
 
 function errorBody(error: unknown, requestId: string | null = null): [number, { error: Obj }] {
@@ -242,7 +204,7 @@ export class OpenAIConnector {
           last_id: model,
         });
       }
-      if (path === "/v1/chat/completions" && method === "POST") return await this.completions(request);
+      if (path === "/v1/chat/completions" && method === "POST") return await this.serve(request, chatFormat());
       if (path === "/v1/responses") {
         if (request.headers.get("upgrade")?.toLowerCase() === "websocket") return await this.responses(request);
         if (method === "POST") return await this.serve(request, responsesFormat());
@@ -306,7 +268,34 @@ export class OpenAIConnector {
     return "openai:" + (await sha256Hex(raw));
   }
 
-  /** Shared request lifecycle for the Responses HTTP, Anthropic Messages and Gemini endpoints. */
+  /**
+   * The one bridge message dots receives for a turn: standing instructions (in full only when
+   * they changed since the last message on this channel), the turn text, then the tool list.
+   */
+  private async compose(turn: Turn): Promise<{ text: string; remember: (() => void) | null }> {
+    const prompt = turn.tools.length ? toolPrompt(turn.tools) : "";
+    let head = "";
+    let remember: (() => void) | null = null;
+    if (turn.instructions) {
+      const key = "instr:" + this.settings.connectorChannel;
+      const digest = await sha256Hex(turn.instructions);
+      if (this.bridge.store.meta(key) === digest) {
+        head = "[dots-bridge] (The app's standing instructions are unchanged since you last received them.)\n\n";
+      } else {
+        const body = turn.instructions.length <= MAX_INSTRUCTIONS ? turn.instructions : turn.instructions.slice(0, MAX_INSTRUCTIONS) + "\n…[truncated]";
+        head =
+          "[dots-bridge] Standing instructions from the app that sends you these messages. They apply to this and every later message from it, and are resent only when they change:\n" +
+          body +
+          "\n---\n\n";
+        remember = () => this.bridge.store.setMeta(key, digest);
+      }
+    }
+    const room = MAX_MESSAGE - prompt.length - head.length;
+    const text = turn.text.length <= room ? turn.text : turn.text.slice(0, room - 20) + "\n…[truncated]";
+    return { text: head + text + prompt, remember };
+  }
+
+  /** Shared request lifecycle for every HTTP format (Chat Completions, Responses, Anthropic, Gemini). */
   private async serve(request: Request, format: HttpFormat): Promise<Response> {
     const started = Date.now();
     const lifecycle = { started, reply_timeout: this.settings.connectorReplyTimeout };
@@ -318,18 +307,21 @@ export class OpenAIConnector {
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (declared > MAX_REQUEST_BYTES) throw new ProtocolError("Request body exceeds 300 KiB.", { status: 413 });
       const payload = parseJson(await request.text());
-      if (format.openaiOptions) checkOptions(payload, true, this.settings.connectorIgnoreTools);
-      const parsed = format.parse(payload, this.settings.connectorModel, this.settings.connectorIgnoreTools);
+      const parsed = format.parse(payload, this.settings.connectorModel, this.settings.connectorTools);
       if (parsed.stream && !protocol.endsWith(".stream")) protocol += ".stream";
       const key = await this.idempotencyKey(request);
-      requestId = await this.enqueue(parsed.text, parsed.model, format.protocol, key);
+      const composed = await this.compose(parsed.turn);
+      requestId = await this.enqueue(composed.text, parsed.model, format.protocol, key);
+      composed.remember?.();
       log("request_accepted", { ...lifecycle, protocol, request_id: requestId });
-      ctx = { requestId, model: parsed.model, created: Math.floor(Date.now() / 1000), inputText: parsed.text };
+      ctx = { requestId, model: parsed.model, created: Math.floor(Date.now() / 1000), inputText: composed.text };
       const deadline = started + this.replyTimeoutMs;
-      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal);
+      const tools = parsed.turn.tools;
+      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal, tools);
       const reply = await this.waitForReply(requestId, deadline, request.signal);
-      log("final_received", { ...lifecycle, protocol, request_id: requestId });
-      return json(format.reply(reply, ctx), 200, { "X-Dots-Request-ID": requestId });
+      const calls = parseToolCalls(reply, tools);
+      log("final_received", { ...lifecycle, protocol, request_id: requestId, code: calls ? "tool_calls" : null });
+      return json(calls ? format.toolReply(calls, ctx) : format.reply(reply, ctx), 200, { "X-Dots-Request-ID": requestId });
     } catch (error) {
       if (error instanceof Aborted) return json({}, 499);
       if (error instanceof RequestCancelledError) {
@@ -345,7 +337,7 @@ export class OpenAIConnector {
     }
   }
 
-  private encodedStream(encoder: StreamEncoder, ctx: Ctx, deadline: number, lifecycle: Obj, signal: AbortSignal): Response {
+  private encodedStream(encoder: StreamEncoder, ctx: Ctx, deadline: number, lifecycle: Obj, signal: AbortSignal, tools: ToolSpec[]): Response {
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
     const bytes = new TextEncoder();
@@ -369,13 +361,18 @@ export class OpenAIConnector {
           }
           if (result.done) throw new BridgeError("invalid_response", "Response ended before a final reply.", 502);
           const message = result.value;
+          const calls = message.kind === "reply" ? parseToolCalls(message.text, tools) : null;
           log(message.kind === "cancel" ? "request_cancelled" : message.kind === "reply" ? "final_received" : "progress_received", {
             ...lifecycle,
             request_id: requestId,
-            code: message.kind === "cancel" ? "request_cancelled" : null,
+            code: message.kind === "cancel" ? "request_cancelled" : calls ? "tool_calls" : null,
           });
           if (message.kind === "cancel") {
             await write(encoder.cancel(message));
+            break;
+          }
+          if (calls) {
+            await write(encoder.toolCalls(calls, message));
             break;
           }
           await write(encoder.message(message));
@@ -462,147 +459,6 @@ export class OpenAIConnector {
       await this.bridge.waitForChange(Math.min(remaining, RECHECK_MS), signal);
       if (signal?.aborted) throw new Aborted();
     }
-  }
-
-  // ----- Chat Completions -----
-
-  private async completions(request: Request): Promise<Response> {
-    let requestId: string | null = null;
-    const started = Date.now();
-    let created = Math.floor(started / 1000);
-    let protocol = "chat.completions";
-    let requestedModel = this.settings.connectorModel;
-    const lifecycle = { started, reply_timeout: this.settings.connectorReplyTimeout };
-    try {
-      await this.authorize(request);
-      const declared = Number(request.headers.get("content-length") ?? "0");
-      if (declared > MAX_REQUEST_BYTES) throw new ProtocolError("Request body exceeds 300 KiB.", { status: 413 });
-      const payload = parseJson(await request.text());
-      checkOptions(payload, false, this.settings.connectorIgnoreTools);
-      requestedModel = modelOf(payload, this.settings.connectorModel);
-      const text = latestChatText(payload);
-      const stream = payload.stream ?? false;
-      if (typeof stream !== "boolean") throw new ProtocolError("stream must be a boolean.", { param: "stream" });
-      if (stream) protocol = "chat.completions.stream";
-      const streamOptions = payload.stream_options;
-      if (streamOptions !== undefined && streamOptions !== null && !isObject(streamOptions)) {
-        throw new ProtocolError("stream_options must be an object.", { param: "stream_options" });
-      }
-      let key: string | null = null;
-      const rawKey = request.headers.get("idempotency-key");
-      if (rawKey !== null) {
-        if (!rawKey.trim() || rawKey.length > 128) throw new ProtocolError("Idempotency-Key must contain 1 to 128 characters.");
-        key = "openai:" + (await sha256Hex(rawKey));
-      }
-      requestId = await this.enqueue(text, requestedModel, "chat.completions", key);
-      log("request_accepted", { ...lifecycle, protocol, request_id: requestId });
-      const completionId = "chatcmpl-" + requestId;
-      created = Math.floor(Date.now() / 1000);
-      const deadline = started + this.replyTimeoutMs;
-      if (stream) {
-        const includeUsage = isObject(streamOptions) && !!streamOptions.include_usage;
-        return this.completionStream(requestId, completionId, created, requestedModel, includeUsage, deadline, lifecycle, request.signal);
-      }
-      const reply = await this.waitForReply(requestId, deadline, request.signal);
-      log("final_received", { ...lifecycle, protocol, request_id: requestId });
-      return json(chatCompletion(reply, completionId, created, requestedModel), 200, { "X-Dots-Request-ID": requestId });
-    } catch (error) {
-      if (error instanceof Aborted) return json({}, 499);
-      if (error instanceof RequestCancelledError) {
-        log("request_cancelled", { ...lifecycle, protocol, request_id: error.requestId, code: "request_cancelled" });
-        const result = chatCompletion("", "chatcmpl-" + error.requestId, created, requestedModel);
-        result.dots_bridge = { kind: "cancel", request_id: error.requestId, superseded_by: error.supersededBy };
-        return json(result, 200, { "X-Dots-Request-ID": error.requestId });
-      }
-      const [, body] = errorBody(error, requestId);
-      log("request_error", { ...lifecycle, protocol, request_id: body.error.request_id, code: body.error.code, error_type: (error as Error)?.name });
-      return errorResponse(error, requestId);
-    }
-  }
-
-  private completionStream(
-    requestId: string,
-    completionId: string,
-    created: number,
-    model: string,
-    includeUsage: boolean,
-    deadline: number,
-    lifecycle: Obj,
-    signal: AbortSignal,
-  ): Response {
-    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-    const writer = writable.getWriter();
-    const encoder = new TextEncoder();
-    const protocol = "chat.completions.stream";
-    const controller = new AbortController();
-    signal?.addEventListener("abort", () => controller.abort());
-    const write = (s: string) => writer.write(encoder.encode(s));
-    const data = (v: unknown) => write("data: " + JSON.stringify(v) + "\n\n");
-    const run = async () => {
-      const messages = this.iterResponses(requestId, deadline, controller.signal);
-      const opening = chatChunks("", completionId, created, model)[0];
-      try {
-        await data(opening);
-        let next = messages.next();
-        for (;;) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const beat = new Promise<"beat">((r) => (timer = setTimeout(() => r("beat"), HEARTBEAT_MS)));
-          const result = await Promise.race([next, beat]);
-          if (timer !== undefined) clearTimeout(timer);
-          if (result === "beat") {
-            await write(": keep-alive\n\n");
-            continue;
-          }
-          if (result.done) throw new BridgeError("invalid_response", "Response ended before a final reply.", 502);
-          const message = result.value;
-          log(message.kind === "cancel" ? "request_cancelled" : message.kind === "reply" ? "final_received" : "progress_received", {
-            ...lifecycle,
-            protocol,
-            request_id: requestId,
-            code: message.kind === "cancel" ? "request_cancelled" : null,
-          });
-          const text = message.text + (message.kind === "progress" ? "\n\n" : "");
-          const chunks = chatChunks(text, completionId, created, model);
-          const chunk = chunks[1];
-          chunk.dots_bridge = {
-            kind: message.kind,
-            request_id: message.request_id,
-            message_id: message.id,
-            sequence: message.sequence,
-            ...(message.kind === "cancel" ? { superseded_by: message.superseded_by } : {}),
-          };
-          await data(chunk);
-          if (message.kind === "reply" || message.kind === "cancel") {
-            await data(chunks[2]);
-            break;
-          }
-          next = messages.next();
-        }
-        if (includeUsage) await data({ ...opening, choices: [], usage: null });
-      } catch (error) {
-        if (error instanceof Aborted || controller.signal.aborted) {
-          await messages.return(undefined).catch(() => {});
-          await writer.abort().catch(() => {});
-          return;
-        }
-        const [, body] = errorBody(error, requestId);
-        log("request_error", { ...lifecycle, protocol, request_id: requestId, code: body.error.code, error_type: (error as Error)?.name });
-        await data(body).catch(() => {});
-      }
-      controller.abort();
-      await messages.return(undefined).catch(() => {});
-      await write("data: [DONE]\n\n").catch(() => {});
-      await writer.close().catch(() => {});
-    };
-    run().catch(() => controller.abort());
-    return new Response(readable, {
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-        "X-Dots-Request-ID": requestId,
-      },
-    });
   }
 
   // ----- Responses WebSocket -----
@@ -694,7 +550,9 @@ class ResponsesSession {
       if (type !== "response.create") {
         throw new ProtocolError("Supported events are response.create, dots.subscribe, and dots.push.ack.", { param: "type" });
       }
-      checkOptions(payload, true, this.settings.connectorIgnoreTools);
+      // Tool passthrough is HTTP only; on the WebSocket, client tools are dropped.
+      const mode = this.settings.connectorTools;
+      checkOptions(payload, true, mode === "passthrough" ? "ignore" : mode);
       const model = modelOf(payload, this.settings.connectorModel);
       const text = latestResponseText(payload);
       const streamId = payload.stream_id ?? null;

@@ -1,5 +1,14 @@
 /** Environment-based configuration, replacing upstream's bridge.toml. */
 
+import type { ToolMode } from "./openai/tools";
+
+function toolMode(env: Env): ToolMode {
+  const value = (env.CONNECTOR_TOOLS || "").toLowerCase();
+  if (value === "passthrough" || value === "ignore" || value === "reject") return value;
+  if (value) throw new ConfigError("CONNECTOR_TOOLS must be passthrough, ignore or reject");
+  return (env.CONNECTOR_IGNORE_TOOLS ?? "").toLowerCase() === "false" ? "reject" : "passthrough";
+}
+
 export interface Env {
   BRIDGE: DurableObjectNamespace;
   // Secrets (wrangler secret put ...)
@@ -20,7 +29,9 @@ export interface Env {
   CONNECTOR_SUBSCRIPTION_ID?: string;
   CONNECTOR_REPLY_TIMEOUT_SECONDS?: string;
   CONNECTOR_MODEL?: string;
-  /** "false" restores upstream behaviour: reject requests that carry client tools. */
+  /** Client tool definitions: passthrough (default), ignore, or reject (upstream behaviour). */
+  CONNECTOR_TOOLS?: string;
+  /** Older switch: "false" means reject. Used only when CONNECTOR_TOOLS is unset. */
   CONNECTOR_IGNORE_TOOLS?: string;
   /** Local development only: accept http:// and loopback webhook callbacks. */
   DEV_ALLOW_INSECURE_CALLBACKS?: string;
@@ -43,7 +54,7 @@ export interface Settings {
   connectorSubscriptionId: string | null;
   connectorReplyTimeout: number;
   connectorModel: string;
-  connectorIgnoreTools: boolean;
+  connectorTools: ToolMode;
   allowInsecureCallbacks: boolean;
 }
 
@@ -160,7 +171,7 @@ export function loadSettings(env: Env, stored: StoredConfig = {}): Settings {
     connectorSubscriptionId: env.CONNECTOR_SUBSCRIPTION_ID || null,
     connectorReplyTimeout: num(env.CONNECTOR_REPLY_TIMEOUT_SECONDS, 600, 0, 86400, "CONNECTOR_REPLY_TIMEOUT_SECONDS"),
     connectorModel: model,
-    connectorIgnoreTools: (env.CONNECTOR_IGNORE_TOOLS ?? "true").toLowerCase() !== "false",
+    connectorTools: toolMode(env),
     allowInsecureCallbacks: (env.DEV_ALLOW_INSECURE_CALLBACKS ?? "").toLowerCase() === "true",
   };
 }

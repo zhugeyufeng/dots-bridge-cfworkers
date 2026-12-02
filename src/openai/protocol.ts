@@ -234,6 +234,26 @@ export class ResponseEventStream {
     return this.number(events);
   }
 
+  /** Finish with tool calls for the client to run: function_call / custom_tool_call items. */
+  toolCalls(items: Obj[], metadata: Obj | null = null): Obj[] {
+    if (this.finished) throw new Error("Response is already finished");
+    this.finished = true;
+    const events: Obj[] = [];
+    for (const done of items) {
+      const outputIndex = this.output.length;
+      const custom = done.type === "custom_tool_call";
+      const value = (custom ? done.input : done.arguments) as string;
+      const ids = { output_index: outputIndex, item_id: done.id };
+      events.push({ type: "response.output_item.added", output_index: outputIndex, item: { ...done, status: "in_progress", ...(custom ? { input: "" } : { arguments: "" }) } });
+      events.push({ type: custom ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta", ...ids, delta: value });
+      events.push({ type: custom ? "response.custom_tool_call_input.done" : "response.function_call_arguments.done", ...ids, ...(custom ? { input: value } : { arguments: value, name: done.name }) });
+      events.push({ type: "response.output_item.done", output_index: outputIndex, item: done });
+      this.output.push(structuredClone(done));
+    }
+    events.push({ type: "response.completed", response: this.response("completed", metadata) });
+    return this.number(events);
+  }
+
   fail(error: Obj, metadata: Obj | null = null): Obj[] {
     if (this.finished) throw new Error("Response is already finished");
     this.finished = true;

@@ -49,5 +49,40 @@ check("google-genai generate_content", g.text == "echo: sdk gem", g)
 text = "".join(c.text or "" for c in gm.models.generate_content_stream(model="gemini-2.5-pro", contents="sdk gem stream"))
 check("google-genai generate_content_stream", text.endswith("echo: sdk gem stream"), text)
 
+# Tool passthrough: e2e.mjs's dot answers "call:<tool> <path>" with a tool call.
+schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+chat_tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": schema}}]
+msgs = [{"role": "user", "content": "call:read_file x.txt"}]
+r = oa.chat.completions.create(model="dots", messages=msgs, tools=chat_tools)
+call = r.choices[0].message.tool_calls[0] if r.choices[0].message.tool_calls else None
+check("openai chat tool_calls", call is not None and call.function.name == "read_file", r)
+msgs += [r.choices[0].message.model_dump(exclude_none=True), {"role": "tool", "tool_call_id": call.id, "content": "X-DATA"}]
+r = oa.chat.completions.create(model="dots", messages=msgs, tools=chat_tools)
+check("openai chat tool result round trip", "X-DATA" in (r.choices[0].message.content or ""), r)
+
+resp_tools = [{"type": "function", "name": "read_file", "description": "Read a file", "parameters": schema}]
+with oa.responses.stream(model="dots", input="call:read_file y.txt", tools=resp_tools) as s:
+    final = s.get_final_response()
+# Progress from dots arrives as commentary messages before the function call.
+fc = next((o for o in final.output if o.type == "function_call"), None)
+check("openai responses.stream function_call", fc is not None and fc.name == "read_file", final)
+r = oa.responses.create(
+    model="dots",
+    tools=resp_tools,
+    input=[{"role": "user", "content": "call:read_file y.txt"}, fc.model_dump(exclude_none=True), {"type": "function_call_output", "call_id": fc.call_id, "output": "Y-DATA"}],
+)
+check("openai responses tool result round trip", "Y-DATA" in r.output_text, r)
+
+anth_tools = [{"name": "read_file", "description": "Read a file", "input_schema": schema}]
+amsgs = [{"role": "user", "content": "call:read_file z.txt"}]
+with an.messages.stream(model="claude-sonnet-4-5", max_tokens=1024, messages=amsgs, tools=anth_tools) as s:
+    m = s.get_final_message()
+use = next((b for b in m.content if b.type == "tool_use"), None)
+check("anthropic stream tool_use", m.stop_reason == "tool_use" and use is not None and use.input == {"path": "z.txt"}, m)
+amsgs += [{"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in m.content]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use.id, "content": "Z-DATA"}]}]
+m = an.messages.create(model="claude-sonnet-4-5", max_tokens=1024, messages=amsgs, tools=anth_tools)
+check("anthropic tool result round trip", "Z-DATA" in m.content[0].text, m)
+
 print(f"[sdk] {'all passed' if not failures else f'{failures} failed'}")
 sys.exit(1 if failures else 0)

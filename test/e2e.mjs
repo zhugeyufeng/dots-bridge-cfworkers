@@ -146,6 +146,20 @@ async function tool(name, args) {
 const delivered = [];
 let behaviour = "reply"; // reply | progress-reply | none | fail-once
 let failedOnce = false;
+const receivedTexts = [];
+
+// Plays a dot that follows the bridge's tool protocol. The bridge wraps the turn text in an
+// optional instructions header and an optional tool list; "call:<tool> <path>" asks for a tool
+// call, anything else is echoed back without the wrapping.
+function dotReply(received) {
+  receivedTexts.push(received);
+  const toolList = received.indexOf("\n\n---\n[dots-bridge] The app that sent");
+  let body = toolList >= 0 ? received.slice(0, toolList) : received;
+  body = body.replace(/^\[dots-bridge\] Standing instructions[\s\S]*?\n---\n\n/, "").replace(/^\[dots-bridge\] \(The app's standing[^\n]*\n\n/, "");
+  const call = /^call:(\S+) (\S+)$/.exec(body);
+  if (call && toolList >= 0) return JSON.stringify({ tool_calls: [{ name: call[1], arguments: { path: call[2] } }] });
+  return "echo: " + body;
+}
 function startHook() {
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
@@ -179,7 +193,7 @@ function startHook() {
             await tool("report_progress", { request_id: data.request_id, text: "working on it", idempotency_key: "p1" });
             await sleep(300);
           }
-          await tool("reply_to_app", { request_id: data.request_id, text: "echo: " + data.text });
+          await tool("reply_to_app", { request_id: data.request_id, text: dotReply(data.text) });
         }, 200);
       });
     });
@@ -313,7 +327,11 @@ async function main() {
     }),
   });
   body = await c.json();
-  check("client tools are ignored", body.choices?.[0]?.message?.content === "echo: tools hi", body);
+  check(
+    "tools are offered to dots; a text reply stays text",
+    body.choices?.[0]?.message?.content === "echo: tools hi" && receivedTexts.at(-1).includes("- read_file"),
+    JSON.stringify(body) + receivedTexts.at(-1),
+  );
 
   behaviour = "progress-reply";
   c = await fetch(BASE + "/v1/chat/completions", {
@@ -396,6 +414,101 @@ async function main() {
   check("Gemini rejects structured output", c.status === 400 && body.error?.status === "INVALID_ARGUMENT", body);
   c = await fetch(BASE + "/v1beta/models", { headers: googHeaders });
   check("Gemini models list", (await c.json()).models?.[0]?.name === "models/dots");
+
+  console.log("Tool passthrough");
+  behaviour = "reply";
+  const fnSchema = { type: "object", properties: { path: { type: "string" } }, required: ["path"] };
+  const chatTools = [{ type: "function", function: { name: "read_file", description: "Read a file", parameters: fnSchema } }];
+  c = await postJson("/v1/chat/completions", { model: "dots", tools: chatTools, messages: [{ role: "user", content: "call:read_file a.txt" }] }, bearer);
+  body = await c.json();
+  const chatCall = body.choices?.[0]?.message?.tool_calls?.[0];
+  check(
+    "Chat: dot's tool request -> tool_calls",
+    body.choices?.[0]?.finish_reason === "tool_calls" && chatCall?.function?.name === "read_file" && JSON.parse(chatCall.function.arguments).path === "a.txt",
+    body,
+  );
+  c = await postJson(
+    "/v1/chat/completions",
+    {
+      model: "dots",
+      tools: chatTools,
+      messages: [
+        { role: "user", content: "call:read_file a.txt" },
+        { role: "assistant", content: null, tool_calls: [chatCall] },
+        { role: "tool", tool_call_id: chatCall?.id, content: "A-CONTENTS" },
+      ],
+    },
+    bearer,
+  );
+  body = await c.json();
+  let content = body.choices?.[0]?.message?.content ?? "";
+  check("Chat: tool result reaches dots", content.includes("Results of the tools") && content.includes("read_file") && content.includes("A-CONTENTS"), content);
+  c = await postJson("/v1/chat/completions", { model: "dots", stream: true, tools: chatTools, messages: [{ role: "user", content: "call:read_file s.txt" }] }, bearer);
+  evs = sseEvents((await c.text()).replace("data: [DONE]\n\n", ""));
+  check(
+    "Chat SSE: tool_calls delta + finish_reason",
+    evs.some((e) => e.data.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === "read_file") && evs.at(-1).data.choices[0].finish_reason === "tool_calls",
+    JSON.stringify(evs),
+  );
+
+  const respTools = [{ type: "function", name: "read_file", description: "Read a file", parameters: fnSchema }];
+  c = await postJson("/v1/responses", { model: "dots", stream: true, tools: respTools, input: "call:read_file b.txt" }, bearer);
+  evs = sseEvents(await c.text());
+  const completed = evs.at(-1).data.response;
+  const fc = completed?.output?.[0];
+  check(
+    "Responses SSE: function_call item",
+    evs.some((e) => e.event === "response.function_call_arguments.done") && fc?.type === "function_call" && JSON.parse(fc.arguments).path === "b.txt",
+    JSON.stringify(evs.map((e) => e.event)),
+  );
+  c = await postJson(
+    "/v1/responses",
+    {
+      model: "dots",
+      tools: respTools,
+      instructions: `RULES-${RUN}`,
+      input: [{ role: "user", content: "call:read_file b.txt" }, fc, { type: "function_call_output", call_id: fc?.call_id, output: "B-CONTENTS" }],
+    },
+    bearer,
+  );
+  body = await c.json();
+  content = body.output?.at(-1)?.content?.[0]?.text ?? "";
+  check("Responses: function_call_output reaches dots", content.includes("B-CONTENTS") && content.includes("read_file"), body);
+  check("Responses: instructions forwarded", receivedTexts.at(-1).startsWith("[dots-bridge] Standing instructions") && receivedTexts.at(-1).includes(`RULES-${RUN}`));
+  c = await postJson("/v1/responses", { model: "dots", instructions: `RULES-${RUN}`, input: "again" }, bearer);
+  await c.json();
+  check("unchanged instructions are not resent", receivedTexts.at(-1).includes("unchanged") && !receivedTexts.at(-1).includes(`RULES-${RUN}`), receivedTexts.at(-1));
+
+  const anthTools = [{ name: "read_file", description: "Read a file", input_schema: fnSchema }];
+  c = await postJson("/v1/messages", { model: "claude-x", max_tokens: 100, stream: true, tools: anthTools, messages: [{ role: "user", content: "call:read_file c.txt" }] }, anthropicHeaders);
+  evs = sseEvents(await c.text());
+  const useStart = evs.find((e) => e.event === "content_block_start" && e.data.content_block.type === "tool_use");
+  const partial = evs.find((e) => e.data.delta?.type === "input_json_delta");
+  check(
+    "Anthropic SSE: tool_use block, stop_reason tool_use",
+    useStart?.data.content_block.name === "read_file" && JSON.parse(partial.data.delta.partial_json).path === "c.txt" &&
+      evs.find((e) => e.event === "message_delta").data.delta.stop_reason === "tool_use",
+    JSON.stringify(evs.map((e) => e.event)),
+  );
+  const toolUseId = useStart?.data.content_block.id;
+  c = await postJson(
+    "/v1/messages",
+    {
+      model: "claude-x",
+      max_tokens: 100,
+      tools: anthTools,
+      messages: [
+        { role: "user", content: "call:read_file c.txt" },
+        { role: "assistant", content: [{ type: "tool_use", id: toolUseId, name: "read_file", input: { path: "c.txt" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: toolUseId, content: "C-CONTENTS" }] },
+      ],
+    },
+    anthropicHeaders,
+  );
+  body = await c.json();
+  content = body.content?.[0]?.text ?? "";
+  check("Anthropic: tool_result reaches dots", content.includes("C-CONTENTS") && content.includes("Your task: call:read_file c.txt"), body);
+  behaviour = "progress-reply";
 
   // Optional: run an external client (e.g. test/sdk_check.py) while this script plays dots.
   if (process.env.E2E_EXTRA_CMD) {

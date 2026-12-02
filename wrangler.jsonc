@@ -30,7 +30,8 @@
     "CONNECTOR_SUBSCRIPTION_ID": "",
     "CONNECTOR_REPLY_TIMEOUT_SECONDS": "600",
     "CONNECTOR_MODEL": "dots",
-    // Drop client-supplied tools (agent frameworks always send them) instead of returning 400.
-    "CONNECTOR_IGNORE_TOOLS": "true"
+    // Client tool definitions: "passthrough" lets dots call them (the client runs them on its
+    // machine), "ignore" drops them, "reject" returns 400 like upstream.
+    "CONNECTOR_TOOLS": "passthrough"
   }
 }

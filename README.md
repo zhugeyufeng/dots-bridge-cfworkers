@@ -173,8 +173,19 @@ curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
 
 对所有格式都适用：
 
-- 只转发**最后一条用户消息**中的文本。system 提示、历史消息、图片和文件都会被忽略；图片仅在 OpenAI 两种格式里会报 400。
-- 客户端带的工具定义按 `CONNECTOR_IGNORE_TOOLS` 处理，默认会被丢弃。dots 只返回文本，不会产生 tool call。结构化输出（JSON schema）会返回 400。
+- 只转发**最后一条用户消息**中的文本，或者上一轮之后返回的工具结果。历史消息、图片和文件都会被忽略；图片仅在 OpenAI 两种格式里会报 400。
+- system / developer / `instructions` 等常驻指令会转给 dots：内容变化时转发全文（最多 8000 字），没变时只附一行说明。bridge 按频道记录上次发送的摘要。
+- 结构化输出（JSON schema）会返回 400。
+
+**工具调用透传**（`CONNECTOR_TOOLS=passthrough`，Chat Completions、Responses HTTP 和 Anthropic Messages 支持；Gemini 与 Responses WebSocket 仍只回复文本）
+
+用 dots 驱动在本机运行的 agent（dsh、Codex、Claude Code、zcode 等，例如作为 Towery 成员）时，dots 本身碰不到你的电脑，命令要由这些 agent 执行：
+
+1. 客户端带着工具（如 shell / Bash）发来请求。bridge 把精简后的工具列表和回复约定附在消息后面，一并转给 dots。
+2. dots 需要执行命令时，只回复一个 JSON 对象：`{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}`。bridge 把它转换成该格式原生的 tool call：Chat 的 `tool_calls`、Responses 的 `function_call` / `custom_tool_call`、Anthropic 的 `tool_use`。
+3. 客户端在本机执行工具，再把结果发回。bridge 把结果整理成下一条消息交给 dots，如此循环，直到 dots 回复普通文本。
+
+以 Towery 为例：dots 收到"Run: towery read"，请求 agent 执行 `towery read --mine`，读到任务后开始处理，最后请求执行 `towery send ...` 把结果发回频道。注意，dots 每走一步都是一次完整的往返，通常要几十秒到几分钟。单条消息最多 16000 字，过长的工具输出会被截断，必要时请让 dots 使用 `--max-bytes` 之类的参数控制输出长度。
 - 流式响应不是逐 token 生成：dots 的进度消息（后接空行）和最终回复各算一块。返回的 token 用量是按"4 个字符 ≈ 1 token"估算的。
 - dots 回复可能要几分钟，客户端的请求超时要设得比 `CONNECTOR_REPLY_TIMEOUT_SECONDS`（默认 600 秒）长。
 
@@ -205,7 +216,7 @@ Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同�
 | connector `--reply-timeout` | `CONNECTOR_REPLY_TIMEOUT_SECONDS` | `600` | |
 | — | `CONNECTOR_ENABLED` | `true` | 设为 `false` 关闭 `/v1/*` |
 | — | `CONNECTOR_MODEL` | `dots` | `/v1/models` 返回的模型名 |
-| — | `CONNECTOR_IGNORE_TOOLS` | `true` | 忽略客户端请求里的 `tools` / `tool_choice` 等（智能体框架通常每次都会带），dots 以纯文本回复；设为 `false` 则与上游一致，直接返回 400 |
+| — | `CONNECTOR_TOOLS` | `passthrough` | 客户端工具定义的处理方式：`passthrough` 把工具交给 dots 调用（由客户端在本机执行，见下文）；`ignore` 丢弃工具，只回复文本；`reject` 与上游一致，返回 400。旧变量 `CONNECTOR_IGNORE_TOOLS=false` 等同于 `reject` |
 
 ### CLI 命令对应
 
