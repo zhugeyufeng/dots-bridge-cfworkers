@@ -1,0 +1,380 @@
+// End-to-end test against a running `wrangler dev` (local only).
+//
+//   node scripts/gen-secrets.mjs --dev-vars   # once
+//   npx wrangler dev --port 8787              # terminal 1
+//   node test/e2e.mjs                         # terminal 2
+//
+// It plays the role of dots: completes the OAuth consent, calls MCP tools, and
+// runs a local Standard Webhooks receiver that answers each delivered event.
+
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+
+const BASE = process.env.BRIDGE_URL ?? "http://127.0.0.1:8787";
+const vars = Object.fromEntries(
+  readFileSync(".dev.vars", "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l && !l.startsWith("#"))
+    .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
+);
+const API_KEY = vars.API_KEY;
+const OWNER_KEY = vars.OWNER_KEY;
+const REDIRECT = vars.REDIRECT_URI;
+const HOOK_PORT = 9998;
+const HOOK_URL = `http://127.0.0.1:${HOOK_PORT}/hook`;
+const SECRET_KEY = randomBytes(32);
+const SECRET = "whsec_" + SECRET_KEY.toString("base64");
+const RUN = randomBytes(4).toString("hex"); // keeps runs independent of persisted local state
+
+let failures = 0;
+let passes = 0;
+function check(name, condition, detail) {
+  if (condition) {
+    passes++;
+    console.log("  ok  ", name);
+  } else {
+    failures++;
+    console.log("  FAIL", name, detail !== undefined ? JSON.stringify(detail).slice(0, 400) : "");
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const b64url = (buf) => buf.toString("base64url");
+
+async function api(method, path, body, headers = {}) {
+  const res = await fetch(BASE + path, {
+    method,
+    headers: { authorization: `Bearer ${API_KEY}`, ...(body ? { "content-type": "application/json" } : {}), ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {}
+  return { status: res.status, data, headers: res.headers };
+}
+
+// ---------------------------------------------------------------- OAuth
+async function login() {
+  console.log("OAuth");
+  const meta = await (await fetch(BASE + "/.well-known/oauth-authorization-server")).json();
+  check("authorization server metadata", meta.token_endpoint === BASE + "/token" && meta.code_challenge_methods_supported[0] === "S256", meta);
+  const prm = await (await fetch(BASE + "/.well-known/oauth-protected-resource/mcp")).json();
+  check("protected resource metadata", prm.resource === BASE + "/mcp", prm);
+  const unauth = await fetch(BASE + "/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  check("unauthenticated /mcp is 401 with resource_metadata", unauth.status === 401 && /resource_metadata=/.test(unauth.headers.get("www-authenticate") ?? ""));
+
+  const verifier = b64url(randomBytes(48));
+  const challenge = b64url(createHash("sha256").update(verifier).digest());
+  const authorize = new URL(BASE + "/authorize");
+  for (const [k, v] of Object.entries({
+    response_type: "code",
+    client_id: "dots-bridge",
+    redirect_uri: REDIRECT,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state: "xyz",
+    scope: "events:read messages:reply",
+    resource: BASE + "/mcp",
+  })) authorize.searchParams.set(k, v);
+  let res = await fetch(authorize, { redirect: "manual" });
+  check("authorize redirects to consent", res.status === 302 && res.headers.get("location").includes("/consent?request_id="), res.status);
+  const consentUrl = res.headers.get("location");
+  const requestId = new URL(consentUrl).searchParams.get("request_id");
+  res = await fetch(consentUrl);
+  const cookie = res.headers.get("set-cookie").split(";")[0];
+  check("consent page renders", res.status === 200 && (await res.text()).includes("Owner key"));
+  res = await fetch(BASE + "/consent", {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: BASE, cookie },
+    body: new URLSearchParams({ request_id: requestId, owner_key: "wrong-key" }),
+  });
+  check("wrong owner key rejected", res.status === 403);
+  res = await fetch(BASE + "/consent", {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: BASE, cookie },
+    body: new URLSearchParams({ request_id: requestId, owner_key: OWNER_KEY }),
+  });
+  const location = res.headers.get("location") ?? "";
+  check("consent redirects to callback with code+state", res.status === 302 && location.startsWith(REDIRECT) && location.includes("state=xyz"), location);
+  const code = new URL(location).searchParams.get("code");
+  const tokenReq = (params) =>
+    fetch(BASE + "/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(params) });
+  res = await tokenReq({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: "dots-bridge", code_verifier: "bad".repeat(15) });
+  check("bad PKCE verifier rejected", res.status === 400);
+  res = await tokenReq({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: "dots-bridge", code_verifier: verifier, resource: BASE + "/mcp" });
+  let token = await res.json();
+  check("code exchanged for tokens", res.status === 200 && token.access_token && token.refresh_token && token.scope === "events:read messages:reply", token);
+  res = await tokenReq({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: "dots-bridge", code_verifier: verifier });
+  check("authorization code is single use", res.status === 400);
+  const firstRefresh = token.refresh_token;
+  res = await tokenReq({ grant_type: "refresh_token", refresh_token: firstRefresh, client_id: "dots-bridge" });
+  token = await res.json();
+  check("refresh rotates tokens", res.status === 200 && token.refresh_token !== firstRefresh, token);
+  return token.access_token;
+}
+
+// ---------------------------------------------------------------- MCP
+let ACCESS = "";
+let rpcId = 0;
+const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
+async function rpc(method, params = {}, { modern = true } = {}) {
+  const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${ACCESS}` };
+  const body = { jsonrpc: "2.0", id: ++rpcId, method, params: modern ? { ...params, _meta: META } : params };
+  if (modern) {
+    headers["mcp-protocol-version"] = "2026-07-28";
+    headers["mcp-method"] = method;
+    if (method === "tools/call") headers["mcp-name"] = params.name;
+  }
+  const res = await fetch(BASE + "/mcp", { method: "POST", headers, body: JSON.stringify(body) });
+  return { status: res.status, ...(await res.json()) };
+}
+async function tool(name, args) {
+  const r = await rpc("tools/call", { name, arguments: args });
+  return r.result;
+}
+
+// ---------------------------------------------------------------- fake dot (webhook receiver)
+const delivered = [];
+let behaviour = "reply"; // reply | progress-reply | none | fail-once
+let failedOnce = false;
+function startHook() {
+  return new Promise((resolve) => {
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        const id = req.headers["webhook-id"];
+        const ts = req.headers["webhook-timestamp"];
+        const expected = "v1," + createHmac("sha256", SECRET_KEY).update(`${id}.${ts}.${raw}`).digest("base64");
+        const valid = (req.headers["webhook-signature"] ?? "").split(" ").includes(expected);
+        const body = JSON.parse(raw);
+        if (!valid) {
+          res.writeHead(401).end();
+          return;
+        }
+        if (body.type === "verification") {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ challenge: body.challenge }));
+          return;
+        }
+        if (behaviour === "fail-once" && !failedOnce) {
+          failedOnce = true;
+          res.writeHead(503, { "retry-after": "1" }).end();
+          return;
+        }
+        delivered.push(body);
+        res.writeHead(202).end();
+        const data = body.data;
+        if (behaviour === "none") return;
+        setTimeout(async () => {
+          if (behaviour === "progress-reply") {
+            await tool("report_progress", { request_id: data.request_id, text: "working on it", idempotency_key: "p1" });
+            await sleep(300);
+          }
+          await tool("reply_to_app", { request_id: data.request_id, text: "echo: " + data.text });
+        }, 200);
+      });
+    });
+    server.listen(HOOK_PORT, "127.0.0.1", () => resolve(server));
+  });
+}
+
+async function waitFor(fn, ms = 8000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) return v;
+    await sleep(150);
+  }
+}
+
+// ---------------------------------------------------------------- main
+async function main() {
+  const health = await fetch(BASE + "/health");
+  check("health", health.status === 200);
+  ACCESS = await login();
+  const hook = await startHook();
+
+  console.log("MCP");
+  let r = await rpc("server/discover");
+  check("server/discover advertises events", r.result?.capabilities?.events && r.result.supportedVersions[0] === "2026-07-28", r);
+  r = await rpc("tools/list");
+  const names = r.result?.tools?.map((t) => t.name) ?? [];
+  check("tools/list has 6 tools with securitySchemes", names.length === 6 && r.result.tools.every((t) => t.securitySchemes), names);
+  r = await rpc("events/list");
+  check("events/list", r.result?.events?.[0]?.name === "app.message.created", r);
+  r = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } }, { modern: false });
+  check("legacy initialize", r.result?.protocolVersion === "2025-06-18", r);
+  r = await rpc("nosuch");
+  check("unknown method -> 404/-32601", r.status === 404 && r.error.code === -32601, r);
+  const res = await fetch(BASE + "/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${ACCESS}`, "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", _meta: META } }),
+  });
+  check("mcp-method header mismatch -> 400", res.status === 400);
+  let t = await tool("get_current_user", {});
+  check("get_current_user", t.structuredContent?.user_id === "owner", t);
+  t = await tool("reply_to_app", {});
+  check("tool argument validation", t.isError === true, t);
+
+  console.log("Subscription and delivery");
+  let a = await api("POST", "/api/messages", { text: "hello" });
+  check("submit without subscription -> 409", a.status === 409 && a.data.code === "no_subscription", a.data);
+  r = await rpc("events/subscribe", { name: "app.message.created", arguments: {}, delivery: { mode: "webhook", url: HOOK_URL, secret: SECRET } });
+  check("events/subscribe verifies challenge", r.result?.id?.startsWith("sub_") && r.result.cursor === null, r);
+  const subId = r.result?.id;
+  a = await api("GET", "/api/subscriptions");
+  check("subscription listed", a.data?.subscriptions?.[0]?.id === subId, a.data);
+
+  behaviour = "progress-reply";
+  a = await api("POST", "/api/messages", { text: "hello", metadata: { source: "e2e" }, idempotency_key: `k-1-${RUN}` });
+  check("submit returns 202", a.status === 202 && a.data.request_id?.startsWith("req_"), a.data);
+  const req1 = a.data.request_id;
+  const again = await api("POST", "/api/messages", { text: "hello", metadata: { source: "e2e" }, idempotency_key: `k-1-${RUN}` });
+  check("idempotent resubmit returns same request", again.data?.request_id === req1, again.data);
+  const conflict = await api("POST", "/api/messages", { text: "different", idempotency_key: `k-1-${RUN}` });
+  check("idempotency conflict -> 409", conflict.status === 409, conflict.data);
+  const replied = await waitFor(async () => {
+    const m = await api("GET", `/api/messages/${req1}`);
+    return m.data?.reply_status === "replied" ? m.data : null;
+  });
+  check("webhook delivered, dot replied", replied?.reply === "echo: hello" && replied.delivery_status === "accepted", replied);
+  const event1 = delivered.find((e) => e.data.request_id === req1);
+  check("delivered event shape", event1?.name === "app.message.created" && event1.data.metadata.source === "e2e", event1);
+  a = await api("GET", `/api/messages/${req1}/responses`);
+  check("responses list: progress then reply", a.data?.messages?.map((m) => m.kind).join(",") === "progress,reply", a.data);
+  t = await tool("reply_to_app", { request_id: req1, text: "other" });
+  check("second different reply rejected", t.isError && t.content[0].text.startsWith("reply_conflict"), t);
+
+  console.log("Retry via alarms");
+  behaviour = "fail-once";
+  const retried = (await api("POST", "/api/messages", { text: "retry me" })).data.request_id;
+  const afterRetry = await waitFor(async () => {
+    const m = await api("GET", `/api/messages/${retried}`);
+    return m.data?.reply_status === "replied" ? m.data : null;
+  }, 15000);
+  check("503 + Retry-After is retried, then accepted", afterRetry?.attempts === 2 && afterRetry.delivery_status === "accepted", afterRetry);
+
+  console.log("Consumers");
+  a = await api("GET", `/api/consumers/e2e-${RUN}?channel=default`);
+  check("consumer cursor starts at 0", a.data?.cursor === 0, a.data);
+  const recv = await api("GET", "/api/received?after=0&limit=100&channel=default");
+  const last = recv.data.messages.at(-1).sequence;
+  a = await api("POST", `/api/consumers/e2e-${RUN}/ack`, { sequence: last, channel: "default" });
+  check("ack advances cursor", a.data?.cursor === last, a.data);
+
+  console.log("Cancellation");
+  behaviour = "none";
+  const old = (await api("POST", "/api/messages", { text: "old task" })).data.request_id;
+  const newer = (await api("POST", "/api/messages", { text: "new task" })).data.request_id;
+  await waitFor(async () => delivered.some((e) => e.data.request_id === newer));
+  t = await tool("cancel_request", { request_id: newer, superseded_by: old });
+  check("cannot cancel in favour of an older request", t.isError, t);
+  t = await tool("cancel_request", { request_id: old, superseded_by: newer });
+  check("cancel_request", !t.isError && t.structuredContent.kind === "cancel", t);
+  a = await api("GET", `/api/messages/${old}`);
+  check("cancelled request status", a.data?.reply_status === "cancelled" && a.data.superseded_by === newer, a.data);
+  t = await tool("reply_to_app", { request_id: old, text: "late" });
+  check("reply to cancelled request rejected", t.isError, t);
+  await tool("reply_to_app", { request_id: newer, text: "done" });
+
+  console.log("OpenAI connector");
+  behaviour = "reply";
+  let c = await fetch(BASE + "/v1/models", { headers: { authorization: `Bearer ${API_KEY}` } });
+  check("/v1/models", (await c.json()).data?.[0]?.id === "dots");
+  c = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  check("connector rejects missing key", c.status === 401);
+  c = await fetch(BASE + "/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "dots", messages: [{ role: "system", content: "x" }, { role: "user", content: "rest hi" }] }),
+  });
+  let body = await c.json();
+  check("chat completion (REST)", body.choices?.[0]?.message?.content === "echo: rest hi" && c.headers.get("x-dots-request-id"), body);
+
+  behaviour = "progress-reply";
+  c = await fetch(BASE + "/v1/chat/completions", {
+    method: "POST",
+    headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "dots", stream: true, messages: [{ role: "user", content: "sse hi" }] }),
+  });
+  const sse = await c.text();
+  const chunks = sse.split("\n\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6));
+  const kinds = chunks.filter((x) => x !== "[DONE]").map((x) => JSON.parse(x)).map((x) => x.dots_bridge?.kind).filter(Boolean);
+  check("chat completion (SSE): progress, reply, [DONE]", kinds.join(",") === "progress,reply" && chunks.at(-1) === "[DONE]", sse.slice(0, 600));
+
+  // WebSocket: response with progress, then push + ack.
+  const wsUrl = BASE.replace(/^http/, "ws") + "/v1/responses";
+  const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${API_KEY}` } });
+  const events = [];
+  const waiters = [];
+  ws.addEventListener("message", (ev) => {
+    const e = JSON.parse(ev.data);
+    events.push(e);
+    for (const w of [...waiters]) w();
+  });
+  const until = (pred, ms = 8000) =>
+    new Promise((resolve) => {
+      const end = setTimeout(() => resolve(null), ms);
+      const test = () => {
+        const hit = events.find(pred);
+        if (hit) {
+          clearTimeout(end);
+          resolve(hit);
+        }
+      };
+      waiters.push(test);
+      test();
+    });
+  await new Promise((r) => ws.addEventListener("open", r));
+  ws.send(JSON.stringify({ type: "response.create", model: "dots", input: "ws hi", stream_id: "s1" }));
+  const done = await until((e) => e.type === "response.completed");
+  const phases = done?.response?.output?.map((o) => o.phase).join(",");
+  check("Responses WebSocket: commentary + final_answer", phases === "commentary,final_answer" && done.stream_id === "s1", done);
+
+  ws.send(JSON.stringify({ type: "dots.subscribe", consumer_id: `e2e-agent-${RUN}` }));
+  const sub = await until((e) => e.type === "dots.subscribed");
+  check("dots.subscribe", sub?.consumer_id === `e2e-agent-${RUN}`, sub);
+  t = await tool("send_to_app", { text: `proactive hello ${RUN}`, idempotency_key: `push-${RUN}` });
+  check("send_to_app", !t.isError && t.structuredContent.kind === "push", t);
+  // Older pushes from earlier runs arrive first; acknowledge them until ours shows up.
+  let push = null;
+  for (let i = 0; i < 50 && !push; i++) {
+    const next = await until((e) => e.type === "dots.push" && !e.seen);
+    if (!next) break;
+    next.seen = true;
+    if (next.message.text === `proactive hello ${RUN}`) push = next;
+    else {
+      ws.send(JSON.stringify({ type: "dots.push.ack", message_id: next.message.id }));
+      await until((e) => e.type === "dots.push.acked" && e.message_id === next.message.id);
+    }
+  }
+  check("dots.push received", push?.message?.text === `proactive hello ${RUN}` && push.message.request_id === null, push);
+  ws.send(JSON.stringify({ type: "dots.push.ack", message_id: push?.message?.id }));
+  const acked = await until((e) => e.type === "dots.push.acked" && e.message_id === push?.message?.id);
+  check("dots.push.acked", acked?.message_id === push?.message?.id, acked);
+  ws.close();
+
+  console.log("Maintenance");
+  a = await api("POST", "/api/admin/prune", { days: 30 });
+  check("prune endpoint", a.status === 200 && typeof a.data.deleted === "number", a.data);
+  a = await api("DELETE", `/api/subscriptions/${subId}`);
+  check("unsubscribe via API", a.status === 200);
+  a = await api("POST", "/api/messages", { text: "after unsubscribe" });
+  check("no subscription after delete", a.status === 409, a.data);
+  a = await api("GET", "/api/subscriptions", null, { authorization: "Bearer nope" });
+  check("API rejects wrong key", a.status === 401);
+
+  hook.close();
+  console.log(`\n${passes} passed, ${failures} failed`);
+  process.exit(failures ? 1 : 0);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

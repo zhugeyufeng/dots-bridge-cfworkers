@@ -1,0 +1,8 @@
+# Copy to .dev.vars for `wrangler dev` (or run: node scripts/gen-secrets.mjs --dev-vars).
+OWNER_KEY=change-me-at-least-32-characters-owner-key
+API_KEY=change-me-at-least-32-characters-application-key
+# 32 random bytes, base64 (node -e "console.log(require('crypto').randomBytes(32).toString('base64'))")
+STORAGE_KEY=
+REDIRECT_URI=http://127.0.0.1:9999/callback
+# Local development only: allow http:// loopback webhook callbacks.
+DEV_ALLOW_INSECURE_CALLBACKS=true

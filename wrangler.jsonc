@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dots-bridge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-25",
+  "observability": { "enabled": true },
+
+  "durable_objects": {
+    "bindings": [{ "name": "BRIDGE", "class_name": "BridgeObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeObject"] }],
+
+  // Non-secret settings. Secrets (OWNER_KEY, API_KEY, STORAGE_KEY) are set with
+  // `npx wrangler secret put <NAME>`; see README.
+  "vars": {
+    // Public HTTPS origin without a path, e.g. "https://dots-bridge.<you>.workers.dev".
+    // Leave empty to use the origin of each incoming request.
+    "PUBLIC_BASE_URL": "",
+    // Exact OAuth callback URL shown during dots plugin registration.
+    "REDIRECT_URI": "",
+    "CLIENT_ID": "dots-bridge",
+    "OWNER_USER_ID": "owner",
+    "SUBSCRIPTION_TTL_SECONDS": "86400",
+    "REPLY_TIMEOUT_SECONDS": "3600",
+    "MAX_DELIVERY_ATTEMPTS": "5",
+    "RETRY_BASE_SECONDS": "1",
+    // Built-in OpenAI-compatible connector at /v1/*.
+    "CONNECTOR_ENABLED": "true",
+    "CONNECTOR_CHANNEL": "default",
+    "CONNECTOR_SUBSCRIPTION_ID": "",
+    "CONNECTOR_REPLY_TIMEOUT_SECONDS": "600",
+    "CONNECTOR_MODEL": "dots"
+  }
+}
