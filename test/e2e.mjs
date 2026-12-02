@@ -156,6 +156,7 @@ function dotReply(received) {
   const toolList = received.indexOf("\n\n---\n[dots-bridge] The app that sent");
   let body = toolList >= 0 ? received.slice(0, toolList) : received;
   body = body.replace(/^\[dots-bridge\] Standing instructions[\s\S]*?\n---\n\n/, "").replace(/^\[dots-bridge\] \(The app's standing[^\n]*\n\n/, "");
+  if (body.includes("please say hi")) return "reply-to: 5\nhi from dots";
   const call = /^call:(\S+) (\S+)$/.exec(body);
   if (call && toolList >= 0) return JSON.stringify({ tool_calls: [{ name: call[1], arguments: { path: call[2] } }] });
   return "echo: " + body;
@@ -508,6 +509,66 @@ async function main() {
   body = await c.json();
   content = body.content?.[0]?.text ?? "";
   check("Anthropic: tool_result reaches dots", content.includes("C-CONTENTS") && content.includes("Your task: call:read_file c.txt"), body);
+
+  console.log("Towery relay");
+  const notification = "[towery] #ops: 2 unread (latest from alice, you were mentioned). Run: towery read";
+  const guide = "<towery-context>GUIDE-SECRET towery rules</towery-context>";
+  const shellTools = [{ type: "function", name: "shell", description: "Runs a shell command", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } }];
+  let before = receivedTexts.length;
+  c = await postJson("/v1/responses", { model: "dots", tools: shellTools, instructions: guide, input: [{ role: "user", content: notification }] }, bearer);
+  body = await c.json();
+  const readCall = body.output?.[0];
+  check(
+    "notification -> bridge asks the agent to run towery read (dots not called)",
+    c.headers.get("x-dots-bridge-local") === "towery" && readCall?.type === "function_call" && JSON.parse(readCall.arguments).command.startsWith("towery read") && receivedTexts.length === before,
+    body,
+  );
+  const history = [{ role: "user", content: notification }, readCall, { type: "function_call_output", call_id: readCall?.call_id, output: "msg#5 alice: @dots please say hi\n" }];
+  c = await postJson("/v1/responses", { model: "dots", tools: shellTools, instructions: guide, input: history }, bearer);
+  body = await c.json();
+  const sent = receivedTexts.at(-1) ?? "";
+  check("dots receives only the read content", receivedTexts.length === before + 1 && sent.includes("please say hi") && !sent.includes("[towery]") && !sent.includes("GUIDE-SECRET"), sent);
+  const sendCall = body.output?.[0];
+  const sendCommand = sendCall?.type === "function_call" ? JSON.parse(sendCall.arguments).command : "";
+  check(
+    "dots' reply -> towery send (bash heredoc, reply-to)",
+    sendCommand.startsWith("towery send --reply-to 5 - <<'DOTS_BRIDGE_EOF'\nhi from dots\nDOTS_BRIDGE_EOF"),
+    JSON.stringify(body.output),
+  );
+  before = receivedTexts.length;
+  c = await postJson(
+    "/v1/responses",
+    { model: "dots", tools: shellTools, instructions: guide, input: [...history, sendCall, { type: "function_call_output", call_id: sendCall?.call_id, output: "sent msg#6" }] },
+    bearer,
+  );
+  body = await c.json();
+  check("towery send output -> bridge ends the turn (dots not called)", body.output?.[0]?.content?.[0]?.text === "Posted the result to Towery." && receivedTexts.length === before, body);
+
+  const bashTool = [{ name: "Bash", description: "Executes a PowerShell command", input_schema: { type: "object", properties: { command: { type: "string" }, description: { type: "string" } }, required: ["command", "description"] } }];
+  c = await postJson("/v1/messages", { model: "claude-x", max_tokens: 100, system: guide, tools: bashTool, messages: [{ role: "user", content: notification }] }, anthropicHeaders);
+  body = await c.json();
+  const use = body.content?.[0];
+  check("Anthropic: notification -> Bash tool_use towery read", body.stop_reason === "tool_use" && use?.input?.command?.startsWith("towery read") && use.input.description, body);
+  c = await postJson(
+    "/v1/messages",
+    {
+      model: "claude-x",
+      max_tokens: 100,
+      stream: true,
+      system: guide,
+      tools: bashTool,
+      messages: [
+        { role: "user", content: notification },
+        { role: "assistant", content: [use] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: use?.id, content: "msg#5 alice: please say hi" }] },
+      ],
+    },
+    anthropicHeaders,
+  );
+  evs = sseEvents(await c.text());
+  const ps = evs.find((e) => e.data.delta?.type === "input_json_delta");
+  const psCommand = ps ? JSON.parse(ps.data.delta.partial_json).command : "";
+  check("Anthropic SSE: towery send via PowerShell here-string", psCommand === "@'\nhi from dots\n'@ | towery send --reply-to 5 -", psCommand);
   behaviour = "progress-reply";
 
   // Optional: run an external client (e.g. test/sdk_check.py) while this script plays dots.

@@ -20,6 +20,12 @@ export interface Turn {
   tools: ToolSpec[];
   /** System / developer instructions, forwarded to dots when they change. */
   instructions: string | null;
+  /** The latest plain user message (before any tool results). */
+  userText?: string | null;
+  /** Arguments of every tool call made since that message. */
+  calls?: string[];
+  /** Tool results returned in this request. */
+  results?: ToolResult[];
 }
 
 export interface Parsed {
@@ -186,11 +192,10 @@ function chatTurn(payload: Obj, mode: ToolMode): Turn {
       }
     }
   }
-  if (results.length) {
-    const original = last >= 0 ? looseText((messages[last] as Obj).content) : null;
-    return { text: resultsText(original, results, textBudget(toolList)), tools: toolList, instructions };
-  }
-  return { text: latestChatText(payload), tools: toolList, instructions };
+  const userText = last >= 0 ? looseText((messages[last] as Obj).content) : null;
+  const chain = { userText, calls: [...calls.values()].map((c) => c.args), results };
+  if (results.length) return { text: resultsText(userText, results, textBudget(toolList)), tools: toolList, instructions, ...chain };
+  return { text: latestChatText(payload), tools: toolList, instructions, ...chain };
 }
 
 export function chatFormat(): HttpFormat {
@@ -272,7 +277,7 @@ function responsesTurn(payload: Obj, mode: ToolMode): Turn {
     typeof payload.instructions === "string" ? payload.instructions : "",
     ...items.filter((m) => isObject(m) && (m.role === "system" || m.role === "developer")).map((m) => looseText((m as Obj).content)),
   ]);
-  if (typeof input === "string") return { text: latestResponseText(payload), tools: toolList, instructions };
+  if (typeof input === "string") return { text: latestResponseText(payload), tools: toolList, instructions, userText: input, calls: [], results: [] };
   let last = -1;
   for (let i = items.length - 1; i >= 0; i--) {
     const m = items[i];
@@ -291,11 +296,10 @@ function responsesTurn(payload: Obj, mode: ToolMode): Turn {
       }
     }
   }
-  if (results.length) {
-    const original = last >= 0 ? looseText((items[last] as Obj).content) : null;
-    return { text: resultsText(original, results, textBudget(toolList)), tools: toolList, instructions };
-  }
-  return { text: latestResponseText(payload), tools: toolList, instructions };
+  const userText = last >= 0 ? looseText((items[last] as Obj).content) : null;
+  const chain = { userText, calls: [...calls.values()].map((c) => c.args), results };
+  if (results.length) return { text: resultsText(userText, results, textBudget(toolList)), tools: toolList, instructions, ...chain };
+  return { text: latestResponseText(payload), tools: toolList, instructions, ...chain };
 }
 
 export function responsesFormat(): HttpFormat {
@@ -416,18 +420,30 @@ function anthropicTurn(payload: Obj, mode: ToolMode): Turn {
       return { name: call?.name ?? "tool", arguments: call?.args ?? "", output: block.is_error ? "[error] " + output : output };
     });
     let original: string | null = null;
+    let originalIndex = -1;
     for (let i = last - 1; i >= 0 && original === null; i--) {
       const m = messages[i];
-      if (isObject(m) && m.role === "user") {
+      if (isObject(m) && m.role === "user" && !(Array.isArray(m.content) && m.content.some((b) => isObject(b) && b.type === "tool_result"))) {
         const pieces = plainBlocks(m.content);
-        if (pieces.length) original = pieces.join("\n");
+        if (pieces.length) {
+          original = pieces.join("\n");
+          originalIndex = i;
+        }
+      }
+    }
+    const chainCalls: string[] = [];
+    for (const m of messages.slice(originalIndex + 1)) {
+      if (isObject(m) && m.role === "assistant" && Array.isArray(m.content)) {
+        for (const b of m.content) if (isObject(b) && b.type === "tool_use") chainCalls.push(argText(b.input));
       }
     }
     const extra = plainBlocks(latest!.content).join("\n").trim();
     const body = resultsText(original, results, textBudget(toolList) - (extra ? Math.min(extra.length, 2000) + 40 : 0));
-    return { text: extra ? `${body}\n\n[The user also wrote]\n${extra.slice(0, 2000)}` : body, tools: toolList, instructions };
+    const text = extra ? `${body}\n\n[The user also wrote]\n${extra.slice(0, 2000)}` : body;
+    return { text, tools: toolList, instructions, userText: original, calls: chainCalls, results };
   }
-  return { text: latestAnthropicText(payload), tools: toolList, instructions };
+  const userText = latest ? plainBlocks(latest.content).join("\n") : null;
+  return { text: latestAnthropicText(payload), tools: toolList, instructions, userText, calls: [], results: [] };
 }
 
 const ANTHROPIC_ERRORS: Record<number, string> = {

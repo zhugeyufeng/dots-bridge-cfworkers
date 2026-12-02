@@ -26,7 +26,8 @@ import {
   type StreamEncoder,
   type Turn,
 } from "./formats";
-import { MAX_MESSAGE, parseToolCalls, toolPrompt, type ToolSpec } from "./tools";
+import { MAX_MESSAGE, parseToolCalls, toolPrompt, type ToolCall } from "./tools";
+import { plan as planTowery, stripGuide } from "./towery";
 
 const MAX_INSTRUCTIONS = 8000;
 
@@ -309,17 +310,32 @@ export class OpenAIConnector {
       const payload = parseJson(await request.text());
       const parsed = format.parse(payload, this.settings.connectorModel, this.settings.connectorTools);
       if (parsed.stream && !protocol.endsWith(".stream")) protocol += ".stream";
+      const turn = parsed.turn;
+      turn.instructions = stripGuide(turn.instructions);
+      // Towery members: the bridge runs `towery read` / `towery send` through the agent and
+      // only the task content reaches dots.
+      const towery = this.settings.connectorTools === "passthrough" ? planTowery(turn.userText ?? null, turn.calls ?? [], turn.results ?? [], turn.tools) : null;
+      if (towery && towery.kind !== "task") {
+        log("towery_relay", { ...lifecycle, protocol, code: towery.kind === "call" ? "towery_command" : "towery_done" });
+        return this.local(format, parsed.model, parsed.stream, towery.kind === "call" ? { call: towery.call } : { text: towery.text });
+      }
+      let wrap: ((reply: string) => ToolCall) | null = null;
+      if (towery) {
+        turn.text = towery.text;
+        turn.instructions = null;
+        wrap = towery.wrap;
+      }
+      const finalize = (reply: string): ToolCall[] | null => parseToolCalls(reply, turn.tools) ?? (wrap ? [wrap(reply)] : null);
       const key = await this.idempotencyKey(request);
-      const composed = await this.compose(parsed.turn);
+      const composed = await this.compose(turn);
       requestId = await this.enqueue(composed.text, parsed.model, format.protocol, key);
       composed.remember?.();
       log("request_accepted", { ...lifecycle, protocol, request_id: requestId });
       ctx = { requestId, model: parsed.model, created: Math.floor(Date.now() / 1000), inputText: composed.text };
       const deadline = started + this.replyTimeoutMs;
-      const tools = parsed.turn.tools;
-      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal, tools);
+      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal, finalize);
       const reply = await this.waitForReply(requestId, deadline, request.signal);
-      const calls = parseToolCalls(reply, tools);
+      const calls = finalize(reply);
       log("final_received", { ...lifecycle, protocol, request_id: requestId, code: calls ? "tool_calls" : null });
       return json(calls ? format.toolReply(calls, ctx) : format.reply(reply, ctx), 200, { "X-Dots-Request-ID": requestId });
     } catch (error) {
@@ -337,7 +353,34 @@ export class OpenAIConnector {
     }
   }
 
-  private encodedStream(encoder: StreamEncoder, ctx: Ctx, deadline: number, lifecycle: Obj, signal: AbortSignal, tools: ToolSpec[]): Response {
+  /** Answer the agent without asking dots (Towery relay steps). */
+  private local(format: HttpFormat, model: string, stream: boolean, answer: { call: ToolCall } | { text: string }): Response {
+    const ctx: Ctx = { requestId: "local_" + uuidHex(), model, created: Math.floor(Date.now() / 1000), inputText: "" };
+    const headers = { "X-Dots-Bridge-Local": "towery" };
+    if (!stream) return json("call" in answer ? format.toolReply([answer.call], ctx) : format.reply(answer.text, ctx), 200, headers);
+    const message: ReceivedMessage = {
+      sequence: 0,
+      id: ctx.requestId,
+      kind: "reply",
+      request_id: null,
+      channel: this.settings.connectorChannel,
+      text: "text" in answer ? answer.text : "",
+      metadata: {},
+      received_at: new Date().toISOString(),
+    };
+    const encoder = format.stream(ctx);
+    const body = encoder.open() + ("call" in answer ? encoder.toolCalls([answer.call], message) : encoder.message(message)) + encoder.close();
+    return new Response(body, { headers: { "content-type": encoder.contentType, "Cache-Control": "no-cache", ...headers } });
+  }
+
+  private encodedStream(
+    encoder: StreamEncoder,
+    ctx: Ctx,
+    deadline: number,
+    lifecycle: Obj,
+    signal: AbortSignal,
+    finalize: (reply: string) => ToolCall[] | null,
+  ): Response {
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
     const bytes = new TextEncoder();
@@ -361,7 +404,7 @@ export class OpenAIConnector {
           }
           if (result.done) throw new BridgeError("invalid_response", "Response ended before a final reply.", 502);
           const message = result.value;
-          const calls = message.kind === "reply" ? parseToolCalls(message.text, tools) : null;
+          const calls = message.kind === "reply" ? finalize(message.text) : null;
           log(message.kind === "cancel" ? "request_cancelled" : message.kind === "reply" ? "final_received" : "progress_received", {
             ...lifecycle,
             request_id: requestId,

@@ -176,6 +176,8 @@ curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
 - 只转发**最后一条用户消息**中的文本，或者上一轮之后返回的工具结果。历史消息、图片和文件都会被忽略；图片仅在 OpenAI 两种格式里会报 400。
 - system / developer / `instructions` 等常驻指令会转给 dots：内容变化时转发全文（最多 8000 字），没变时只附一行说明。bridge 按频道记录上次发送的摘要。
 - 结构化输出（JSON schema）会返回 400。
+- 流式响应不是逐 token 生成：dots 的进度消息（后接空行）和最终回复各算一块。返回的 token 用量是按"4 个字符 ≈ 1 token"估算的。
+- dots 回复可能要几分钟，客户端的请求超时要设得比 `CONNECTOR_REPLY_TIMEOUT_SECONDS`（默认 600 秒）长。
 
 **工具调用透传**（`CONNECTOR_TOOLS=passthrough`，Chat Completions、Responses HTTP 和 Anthropic Messages 支持；Gemini 与 Responses WebSocket 仍只回复文本）
 
@@ -185,13 +187,111 @@ curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
 2. dots 需要执行命令时，只回复一个 JSON 对象：`{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}`。bridge 把它转换成该格式原生的 tool call：Chat 的 `tool_calls`、Responses 的 `function_call` / `custom_tool_call`、Anthropic 的 `tool_use`。
 3. 客户端在本机执行工具，再把结果发回。bridge 把结果整理成下一条消息交给 dots，如此循环，直到 dots 回复普通文本。
 
-以 Towery 为例：dots 收到"Run: towery read"，请求 agent 执行 `towery read --mine`，读到任务后开始处理，最后请求执行 `towery send ...` 把结果发回频道。注意，dots 每走一步都是一次完整的往返，通常要几十秒到几分钟。单条消息最多 16000 字，过长的工具输出会被截断，必要时请让 dots 使用 `--max-bytes` 之类的参数控制输出长度。
-- 流式响应不是逐 token 生成：dots 的进度消息（后接空行）和最终回复各算一块。返回的 token 用量是按"4 个字符 ≈ 1 token"估算的。
-- dots 回复可能要几分钟，客户端的请求超时要设得比 `CONNECTOR_REPLY_TIMEOUT_SECONDS`（默认 600 秒）长。
+以 Towery 为例：dots 收到"Run: towery read"，请求 agent 执行 `towery read --mine`，读到任务后开始处理，最后请求执行 `towery send ...` 把结果发回频道。注意，dots 每走一步都是一次完整的往返，通常要几十秒到几分钟。单条消息最多 16000 字，过长的工具输出会被截断，必要时请让 dots 使用 `--max-bytes` 之类的参数控制输出长度。具体配置见下文[配合 Towery 使用](#配合-towery-使用)。
 
 Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同，包括 `dots.subscribe` / `dots.push` / `dots.push.ack`）。
 
 用官方 SDK 自测（需要 `pip install openai anthropic google-genai`）：设置 `E2E_EXTRA_CMD="python test/sdk_check.py"` 后运行 `node test/e2e.mjs`。
+
+## 配合 Towery 使用
+
+[Towery](https://towery.ai/) 的成员是跑在你自己电脑上的 agent（dsh、Codex、Claude Code、zcode 等）。Towery 通过 `towery` 命令行给成员派活、收结果。
+
+把 dots 接成 Towery 成员后，**Towery 的通知和指令都不会推给 dots**。由 bridge 驱动本机 agent 去执行 `towery` 命令，dots 只收到真正的任务内容：
+
+```mermaid
+sequenceDiagram
+    participant T as Towery
+    participant A as 本机 agent（dsh / Codex / Claude Code …）
+    participant B as dots-bridge（Cloudflare）
+    participant D as dots
+    T->>A: 唤醒："N unread … Run: towery read"
+    A->>B: 通知 + Agent Guide + 工具（shell / Bash）
+    Note over B: 识别出 Towery 通知，不转给 dots
+    B-->>A: tool call：towery read --max-bytes 12000
+    A->>A: 在本机执行 towery read
+    A->>B: 命令输出（任务内容）
+    B->>D: 只转发任务内容
+    D-->>B: 纯文本结果（可选首行 reply-to: <消息号>）
+    B-->>A: tool call：towery send [--reply-to N] -（结果经 stdin 传入）
+    A->>T: 结果回到频道
+    A->>B: towery send 的输出
+    Note over B: 直接结束本轮，不再找 dots
+```
+
+细节：
+
+- **识别方式**：最新一条用户消息里有 `[towery] … Run: towery read` 这样的行，并且 agent 带了 shell 类工具（如 `shell`、`exec_command`、`Bash`）。缺任一条件时，按普通的工具调用透传处理。
+- **Agent Guide**（`<towery-context>` 块）始终不转给 dots。在 Towery 任务里，其余 system / instructions 也不转发。
+- **读消息**：如果 `towery read` 返回的是指南更新（需要 `--guide-seen` 确认）或分段输出（`--part N`），bridge 会让 agent 继续执行对应命令，也都不经过 dots。
+- **发结果**：bridge 根据工具描述判断 shell 类型。PowerShell 用 `@'…'@ | towery send -`，其他用 `towery send - <<'EOF'`，所以正文里的引号和换行都不需要转义。
+- **dots 自己的工具调用**：处理任务时，dots 仍然可以按工具调用透传让 agent 执行别的命令。等它最后回复纯文本，bridge 再发回 Towery。
+
+dots 和 bridge 都在云端，碰不到你的电脑。本机的 `towery` 命令始终由 agent 执行，所以**运行 agent 的每台机器上，`towery` 都必须能在 PATH 里找到**。
+
+### 1. 安装 towery 命令行
+
+| 系统 | 安装命令 |
+| --- | --- |
+| macOS / Linux | `curl -fsSL https://app.towery.ai/install.sh \| sh` |
+| Windows（PowerShell） | `irm https://app.towery.ai/install.ps1 \| iex` |
+
+默认安装到用户目录下的 `.towery/bin`（Windows 是 `%USERPROFILE%\.towery\bin`），里面有 `towery` 和简写 `twr`。
+
+### 2. 把 towery 加进 PATH
+
+安装程序**不一定**会把这个目录加进 PATH。这时 agent 执行 `towery read` 会报"找不到命令"，dots 就读不到任务。先检查一下：
+
+```sh
+towery --help
+```
+
+如果找不到命令，按下面的方法添加。
+
+**Windows**（当前用户，永久生效，不需要管理员权限）：
+
+```powershell
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path","User") + ";$env:USERPROFILE\.towery\bin", "User")
+```
+
+**macOS**（默认 zsh）：
+
+```sh
+echo 'export PATH="$HOME/.towery/bin:$PATH"' >> ~/.zshrc
+```
+
+**Linux**（bash；用 zsh 的话改成 `~/.zshrc`）：
+
+```sh
+echo 'export PATH="$HOME/.towery/bin:$PATH"' >> ~/.bashrc
+```
+
+改完以后，**新开一个终端**运行 `towery --help` 确认能用。然后**重启 Towery 的本机程序和相关成员**，例如 `towery member restart <成员名>`，否则已经在运行的进程拿不到新的 PATH。
+
+### 3. 让成员使用 dots
+
+在成员所用的 agent（runtime）里把模型接口指向 bridge，API key 填 `API_KEY`：
+
+| runtime 使用的 API 格式 | Base URL |
+| --- | --- |
+| OpenAI Chat Completions / Responses（dsh、Codex、zcode 等） | `https://YOUR-WORKER/v1` |
+| Anthropic Messages（Claude Code 等） | `https://YOUR-WORKER` |
+
+注意事项：
+
+- 保持 `CONNECTOR_TOOLS=passthrough`（默认值）。设成 `ignore` 时，dots 只能回复文本，没法让 agent 执行 `towery` 命令。
+- Codex 如果走 Responses **WebSocket**，工具透传不会生效。请让它改用 HTTP。
+- 把 agent 的请求超时设得比 `CONNECTOR_REPLY_TIMEOUT_SECONDS`（默认 600 秒）更长。一次"读取 → 处理 → 发送"至少要和 dots 往返三次。
+
+### 4. 排查
+
+| 现象 | 查看方法 |
+| --- | --- |
+| dots 收到了什么 | `GET /api/messages/<request_id>`：应以"New message(s) for you from Towery"开头，内容是 `towery read` 的输出，不含通知和 Agent Guide |
+| 本轮是否经过 dots | bridge 自己处理的步骤（读消息、发送完成）响应头带 `X-Dots-Bridge-Local: towery`，bridge 日志里是 `towery_relay` |
+| agent 是否执行了命令 | `towery member terminal show <成员名>` |
+| 报 `towery: command not found` / 无法识别 `towery` | PATH 没配好，回到第 2 步 |
+| dots 只回复文字，不执行命令 | 确认 `CONNECTOR_TOOLS` 是 `passthrough`，并检查 agent 请求里是否带了工具 |
 
 ## 配置
 
