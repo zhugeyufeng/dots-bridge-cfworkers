@@ -17,6 +17,19 @@ import {
   ProtocolError,
   ResponseEventStream,
 } from "./protocol";
+import {
+  anthropicCountTokens,
+  anthropicError,
+  anthropicFormat,
+  geminiError,
+  geminiFormat,
+  geminiModel,
+  responsesFormat,
+  tokens,
+  type Ctx,
+  type HttpFormat,
+  type StreamEncoder,
+} from "./formats";
 
 type Obj = Record<string, unknown>;
 
@@ -186,9 +199,14 @@ export class OpenAIConnector {
     return this.settings.connectorReplyTimeout * 1000;
   }
 
+  /** Accepts the key the way each SDK sends it: Bearer (OpenAI), x-api-key (Anthropic), x-goog-api-key or ?key= (Gemini). */
   private async authorize(request: Request): Promise<void> {
     const header = request.headers.get("authorization") ?? "";
-    const ok = header.slice(0, 7).toLowerCase() === "bearer " && (await safeEqual(header.slice(7), this.settings.apiKey));
+    const supplied =
+      header.slice(0, 7).toLowerCase() === "bearer "
+        ? header.slice(7)
+        : (request.headers.get("x-api-key") ?? request.headers.get("x-goog-api-key") ?? new URL(request.url).searchParams.get("key"));
+    const ok = supplied !== null && (await safeEqual(supplied, this.settings.apiKey));
     if (!ok) throw new ProtocolError("Invalid API key.", { status: 401, code: "invalid_api_key" });
     const origin = request.headers.get("origin");
     if (origin !== null) {
@@ -201,25 +219,188 @@ export class OpenAIConnector {
   }
 
   async handle(request: Request, path: string): Promise<Response> {
+    const method = request.method;
+    const model = this.settings.connectorModel;
+    const gemini = /^\/v1(?:beta|alpha)?\/models\/([^/:]+)(?::([A-Za-z]+))?$/.exec(path);
+    if (gemini && (gemini[2] !== undefined || path.startsWith("/v1beta/") || path.startsWith("/v1alpha/"))) {
+      return this.gemini(request, decodeURIComponent(gemini[1]), gemini[2] ?? null);
+    }
+    if (path === "/v1beta/models" || path === "/v1alpha/models") {
+      return this.guard(request, geminiError, () => json({ models: [geminiModel(model)] }));
+    }
     try {
-      if (path === "/v1/models" && request.method === "GET") {
+      if (path === "/v1/models" && method === "GET") {
         await this.authorize(request);
+        // One listing that satisfies both the OpenAI and the Anthropic SDK model objects.
         return json({
           object: "list",
-          data: [{ id: this.settings.connectorModel, object: "model", created: 0, owned_by: "dots-bridge" }],
+          data: [
+            { id: model, object: "model", created: 0, owned_by: "dots-bridge", type: "model", display_name: model, created_at: "1970-01-01T00:00:00Z" },
+          ],
+          has_more: false,
+          first_id: model,
+          last_id: model,
         });
       }
-      if (path === "/v1/chat/completions" && request.method === "POST") return await this.completions(request);
+      if (path === "/v1/chat/completions" && method === "POST") return await this.completions(request);
       if (path === "/v1/responses") {
-        if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-          throw new ProtocolError("The Responses HTTP API is unsupported; connect with a WebSocket.", { status: 400 });
-        }
-        return await this.responses(request);
+        if (request.headers.get("upgrade")?.toLowerCase() === "websocket") return await this.responses(request);
+        if (method === "POST") return await this.serve(request, responsesFormat());
+        throw new ProtocolError("Use POST, or connect with a WebSocket.", { status: 405, code: "method_not_allowed" });
+      }
+      if (path === "/v1/messages" && method === "POST") return await this.serve(request, anthropicFormat());
+      if (path === "/v1/messages/count_tokens" && method === "POST") {
+        return this.guard(request, anthropicError, async () => json(anthropicCountTokens(parseJson(await request.text()))));
       }
       return json({ error: { message: "Not found", type: "invalid_request_error", param: null, code: "not_found" } }, 404);
     } catch (error) {
       return errorResponse(error);
     }
+  }
+
+  private gemini(request: Request, model: string, action: string | null): Promise<Response> {
+    if (action === null) {
+      return this.guard(request, geminiError, () => {
+        if (model !== this.settings.connectorModel) throw new ProtocolError(`Model ${model} is not found.`, { status: 404, code: "not_found" });
+        return json(geminiModel(model));
+      });
+    }
+    if (request.method !== "POST") {
+      return this.guard(request, geminiError, () => {
+        throw new ProtocolError("Use POST.", { status: 405, code: "method_not_allowed" });
+      });
+    }
+    if (action === "countTokens") {
+      return this.guard(request, geminiError, async () => {
+        const payload = parseJson(await request.text());
+        const inner = isObject(payload.generateContentRequest) ? payload.generateContentRequest : payload;
+        const contents = Array.isArray(inner.contents) ? inner.contents : [];
+        const all = contents.flatMap((c) => (isObject(c) && Array.isArray(c.parts) ? c.parts : [])).map((p) => (isObject(p) && typeof p.text === "string" ? p.text : ""));
+        return json({ totalTokens: tokens(all.join("\n")) });
+      });
+    }
+    if (action !== "generateContent" && action !== "streamGenerateContent") {
+      return this.guard(request, geminiError, () => {
+        throw new ProtocolError(`Method ${action} is not supported.`, { status: 404, code: "not_found" });
+      });
+    }
+    const sseMode = new URL(request.url).searchParams.get("alt") === "sse";
+    return this.serve(request, geminiFormat(model, action === "streamGenerateContent", sseMode));
+  }
+
+  /** Authorize, run a small handler, and render any failure in the caller's error format. */
+  private async guard(request: Request, render: (status: number, err: Obj) => Obj, run: () => Response | Promise<Response>): Promise<Response> {
+    try {
+      await this.authorize(request);
+      return await run();
+    } catch (error) {
+      const [status, body] = errorBody(error);
+      return json(render(status, body.error), status, status === 401 ? { "WWW-Authenticate": "Bearer" } : {});
+    }
+  }
+
+  private async idempotencyKey(request: Request): Promise<string | null> {
+    const raw = request.headers.get("idempotency-key");
+    if (raw === null) return null;
+    if (!raw.trim() || raw.length > 128) throw new ProtocolError("Idempotency-Key must contain 1 to 128 characters.");
+    return "openai:" + (await sha256Hex(raw));
+  }
+
+  /** Shared request lifecycle for the Responses HTTP, Anthropic Messages and Gemini endpoints. */
+  private async serve(request: Request, format: HttpFormat): Promise<Response> {
+    const started = Date.now();
+    const lifecycle = { started, reply_timeout: this.settings.connectorReplyTimeout };
+    let protocol = format.protocol;
+    let requestId: string | null = null;
+    let ctx: Ctx = { requestId: "", model: this.settings.connectorModel, created: Math.floor(started / 1000), inputText: "" };
+    try {
+      await this.authorize(request);
+      const declared = Number(request.headers.get("content-length") ?? "0");
+      if (declared > MAX_REQUEST_BYTES) throw new ProtocolError("Request body exceeds 300 KiB.", { status: 413 });
+      const payload = parseJson(await request.text());
+      if (format.openaiOptions) checkOptions(payload, true, this.settings.connectorIgnoreTools);
+      const parsed = format.parse(payload, this.settings.connectorModel, this.settings.connectorIgnoreTools);
+      if (parsed.stream && !protocol.endsWith(".stream")) protocol += ".stream";
+      const key = await this.idempotencyKey(request);
+      requestId = await this.enqueue(parsed.text, parsed.model, format.protocol, key);
+      log("request_accepted", { ...lifecycle, protocol, request_id: requestId });
+      ctx = { requestId, model: parsed.model, created: Math.floor(Date.now() / 1000), inputText: parsed.text };
+      const deadline = started + this.replyTimeoutMs;
+      if (parsed.stream) return this.encodedStream(format.stream(ctx), ctx, deadline, { ...lifecycle, protocol }, request.signal);
+      const reply = await this.waitForReply(requestId, deadline, request.signal);
+      log("final_received", { ...lifecycle, protocol, request_id: requestId });
+      return json(format.reply(reply, ctx), 200, { "X-Dots-Request-ID": requestId });
+    } catch (error) {
+      if (error instanceof Aborted) return json({}, 499);
+      if (error instanceof RequestCancelledError) {
+        log("request_cancelled", { ...lifecycle, protocol, request_id: error.requestId, code: "request_cancelled" });
+        return json(format.cancelled({ ...ctx, requestId: error.requestId }, error.supersededBy), 200, { "X-Dots-Request-ID": error.requestId });
+      }
+      const [status, body] = errorBody(error, requestId);
+      log("request_error", { ...lifecycle, protocol, request_id: body.error.request_id, code: body.error.code, error_type: (error as Error)?.name });
+      const headers: Record<string, string> = { "x-should-retry": "false" };
+      if (status === 401) headers["WWW-Authenticate"] = "Bearer";
+      if (body.error.request_id) headers["X-Dots-Request-ID"] = body.error.request_id as string;
+      return json(format.error(status, body.error), status, headers);
+    }
+  }
+
+  private encodedStream(encoder: StreamEncoder, ctx: Ctx, deadline: number, lifecycle: Obj, signal: AbortSignal): Response {
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const bytes = new TextEncoder();
+    const controller = new AbortController();
+    signal?.addEventListener("abort", () => controller.abort());
+    const write = (s: string) => (s ? writer.write(bytes.encode(s)) : Promise.resolve());
+    const requestId = ctx.requestId;
+    const run = async () => {
+      const messages = this.iterResponses(requestId, deadline, controller.signal);
+      try {
+        await write(encoder.open());
+        let next = messages.next();
+        for (;;) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const beat = new Promise<"beat">((r) => (timer = setTimeout(() => r("beat"), HEARTBEAT_MS)));
+          const result = await Promise.race([next, beat]);
+          if (timer !== undefined) clearTimeout(timer);
+          if (result === "beat") {
+            await write(encoder.heartbeat());
+            continue;
+          }
+          if (result.done) throw new BridgeError("invalid_response", "Response ended before a final reply.", 502);
+          const message = result.value;
+          log(message.kind === "cancel" ? "request_cancelled" : message.kind === "reply" ? "final_received" : "progress_received", {
+            ...lifecycle,
+            request_id: requestId,
+            code: message.kind === "cancel" ? "request_cancelled" : null,
+          });
+          if (message.kind === "cancel") {
+            await write(encoder.cancel(message));
+            break;
+          }
+          await write(encoder.message(message));
+          if (message.kind === "reply") break;
+          next = messages.next();
+        }
+      } catch (error) {
+        if (error instanceof Aborted || controller.signal.aborted) {
+          await messages.return(undefined).catch(() => {});
+          await writer.abort().catch(() => {});
+          return;
+        }
+        const [status, body] = errorBody(error, requestId);
+        log("request_error", { ...lifecycle, request_id: requestId, code: body.error.code, error_type: (error as Error)?.name });
+        await write(encoder.error(status, body.error)).catch(() => {});
+      }
+      controller.abort();
+      await messages.return(undefined).catch(() => {});
+      await write(encoder.close()).catch(() => {});
+      await writer.close().catch(() => {});
+    };
+    run().catch(() => controller.abort());
+    return new Response(readable, {
+      headers: { "content-type": encoder.contentType, "Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Dots-Request-ID": requestId },
+    });
   }
 
   private async enqueue(text: string, model: string, protocol: string, key: string | null): Promise<string> {

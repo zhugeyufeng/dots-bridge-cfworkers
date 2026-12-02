@@ -191,7 +191,8 @@ export class BridgeObject extends DurableObject<Env> {
 
     if (path.startsWith("/api/")) return this.api(request, url, path);
 
-    if (path.startsWith("/v1/")) {
+    // /v1/* serves the OpenAI and Anthropic formats; /v1beta/* and /v1alpha/* the Gemini API.
+    if (path.startsWith("/v1/") || path.startsWith("/v1beta/") || path.startsWith("/v1alpha/")) {
       if (!this.settings!.connectorEnabled) return json({ code: "not_found", message: "Not found." }, 404);
       return this.connector!.handle(request, path);
     }

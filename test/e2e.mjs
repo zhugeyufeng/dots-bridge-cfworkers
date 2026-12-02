@@ -326,6 +326,87 @@ async function main() {
   const kinds = chunks.filter((x) => x !== "[DONE]").map((x) => JSON.parse(x)).map((x) => x.dots_bridge?.kind).filter(Boolean);
   check("chat completion (SSE): progress, reply, [DONE]", kinds.join(",") === "progress,reply" && chunks.at(-1) === "[DONE]", sse.slice(0, 600));
 
+  console.log("Other API formats");
+  const postJson = (path, payload, headers) =>
+    fetch(BASE + path, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(payload) });
+  const sseEvents = (raw) =>
+    raw.split("\n\n").filter((b) => b.includes("data: ")).map((b) => {
+      const event = /^event: (.*)$/m.exec(b)?.[1] ?? null;
+      return { event, data: JSON.parse(/^data: (.*)$/m.exec(b)[1]) };
+    });
+  const bearer = { authorization: `Bearer ${API_KEY}` };
+
+  c = await postJson("/v1/responses", { model: "dots", input: [{ role: "user", content: "resp hi" }], tools: [{ type: "function", name: "x" }] }, bearer);
+  body = await c.json();
+  check("Responses HTTP", body.object === "response" && body.status === "completed" && body.output.at(-1).content[0].text === "echo: resp hi", body);
+  c = await postJson("/v1/responses", { model: "dots", input: "resp sse", stream: true }, bearer);
+  let evs = sseEvents(await c.text());
+  check(
+    "Responses HTTP SSE: created ... completed",
+    evs[0].event === "response.created" && evs.at(-1).data.type === "response.completed" && evs.some((e) => e.data.delta === "echo: resp sse"),
+    JSON.stringify(evs.map((e) => e.event)),
+  );
+
+  const anthropicHeaders = { "x-api-key": API_KEY, "anthropic-version": "2023-06-01" };
+  c = await postJson("/v1/messages", { model: "claude-x", max_tokens: 100, messages: [{ role: "user", content: "x" }] }, { "x-api-key": "wrong" });
+  body = await c.json();
+  check("Anthropic: wrong key -> authentication_error", c.status === 401 && body.type === "error" && body.error.type === "authentication_error", body);
+  c = await postJson(
+    "/v1/messages",
+    {
+      model: "claude-x",
+      max_tokens: 100,
+      system: "be brief",
+      messages: [{ role: "user", content: [{ type: "text", text: "anth hi" }] }],
+      tools: [{ name: "read_file", input_schema: { type: "object" } }],
+      tool_choice: { type: "any" },
+    },
+    anthropicHeaders,
+  );
+  body = await c.json();
+  check("Anthropic Messages", body.type === "message" && body.content[0].text === "echo: anth hi" && body.stop_reason === "end_turn" && body.model === "claude-x", body);
+  c = await postJson("/v1/messages", { model: "claude-x", max_tokens: 100, stream: true, messages: [{ role: "user", content: "anth sse" }] }, anthropicHeaders);
+  evs = sseEvents(await c.text());
+  const text = evs.filter((e) => e.event === "content_block_delta").map((e) => e.data.delta.text).join("");
+  check(
+    "Anthropic SSE: message_start ... message_stop",
+    evs[0].event === "message_start" && evs.at(-1).event === "message_stop" && text === "working on it\n\necho: anth sse",
+    JSON.stringify(evs.map((e) => e.event)) + " " + JSON.stringify(text),
+  );
+  c = await postJson("/v1/messages/count_tokens", { model: "claude-x", messages: [{ role: "user", content: "12345678" }] }, anthropicHeaders);
+  check("Anthropic count_tokens", (await c.json()).input_tokens === 2);
+
+  const googHeaders = { "x-goog-api-key": API_KEY };
+  const contents = (t) => [{ role: "user", parts: [{ text: t }] }];
+  c = await postJson("/v1beta/models/gemini-x:generateContent", { contents: contents("gem hi"), tools: [{ functionDeclarations: [{ name: "f" }] }] }, googHeaders);
+  body = await c.json();
+  check("Gemini generateContent", body.candidates?.[0]?.content?.parts?.[0]?.text === "echo: gem hi" && body.candidates[0].finishReason === "STOP", body);
+  c = await postJson(`/v1beta/models/gemini-x:streamGenerateContent?alt=sse&key=${API_KEY}`, { contents: contents("gem sse") }, {});
+  evs = sseEvents(await c.text());
+  check(
+    "Gemini streamGenerateContent (SSE, ?key=)",
+    evs.length === 2 && evs[1].data.candidates[0].finishReason === "STOP" && evs[1].data.candidates[0].content.parts[0].text === "echo: gem sse",
+    JSON.stringify(evs),
+  );
+  c = await postJson("/v1beta/models/gemini-x:streamGenerateContent", { contents: contents("gem arr") }, googHeaders);
+  const arr = JSON.parse(await c.text());
+  check("Gemini streamGenerateContent (JSON array)", Array.isArray(arr) && arr.at(-1).candidates[0].content.parts[0].text === "echo: gem arr", arr);
+  c = await postJson("/v1beta/models/gemini-x:generateContent", { contents: contents("x"), generationConfig: { responseMimeType: "application/json" } }, googHeaders);
+  body = await c.json();
+  check("Gemini rejects structured output", c.status === 400 && body.error?.status === "INVALID_ARGUMENT", body);
+  c = await fetch(BASE + "/v1beta/models", { headers: googHeaders });
+  check("Gemini models list", (await c.json()).models?.[0]?.name === "models/dots");
+
+  // Optional: run an external client (e.g. test/sdk_check.py) while this script plays dots.
+  if (process.env.E2E_EXTRA_CMD) {
+    const { spawn } = await import("node:child_process");
+    const [cmd, ...args] = process.env.E2E_EXTRA_CMD.split(" ");
+    const code = await new Promise((resolve) =>
+      spawn(cmd, args, { stdio: "inherit", env: { ...process.env, BRIDGE_URL: BASE, API_KEY } }).on("exit", resolve),
+    );
+    check("E2E_EXTRA_CMD succeeded", code === 0, code);
+  }
+
   // WebSocket: response with progress, then push + ack.
   const wsUrl = BASE.replace(/^http/, "ws") + "/v1/responses";
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${API_KEY}` } });

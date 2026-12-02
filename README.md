@@ -12,7 +12,11 @@
   同时支持 MCP 2026-07-28（`server/discover`、逐请求 `_meta` 信封、`Mcp-Method`/`Mcp-Name` 头）和旧版 `initialize` 握手。
 - **单用户 OAuth**：预注册公共客户端 + PKCE S256、所有者密钥同意页、刷新令牌轮换与重放检测、令牌撤销；只存令牌摘要。
 - **应用 HTTP API `/api/*`**：与上游完全相同的路径和 JSON，**上游的 Python 客户端（`BridgeClient` / `AsyncBridgeClient`）可直接指向 Worker 地址使用**。
-- **OpenAI 兼容接口 `/v1/*`**（内置，无需单独起 connector 进程）：Chat Completions REST / SSE、Responses WebSocket（含 `dots.subscribe` 推送与 ACK）。
+- **模型 API 兼容接口**（内置，无需单独起 connector 进程），把 dots 当成一个"模型"接入各类客户端：
+  - OpenAI Chat Completions：`/v1/chat/completions`（REST / SSE）
+  - OpenAI Responses：`/v1/responses`（HTTP / SSE，以及 WebSocket，含 `dots.subscribe` 推送与 ACK）
+  - Anthropic Messages：`/v1/messages`（REST / SSE）、`/v1/messages/count_tokens`
+  - Gemini API：`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（`?alt=sse` 或 JSON 数组）、`:countTokens`
 - **可靠投递**：Standard Webhooks 签名、回调挑战校验、指数退避重试（尊重 `Retry-After`）、30 秒租约、410 自动删除订阅。
 
 ## 架构
@@ -20,13 +24,13 @@
 ```mermaid
 flowchart LR
     App[你的应用 / Agent]
-    OAI[OpenAI 兼容客户端]
+    OAI[OpenAI / Anthropic / Gemini 客户端]
     subgraph CF[Cloudflare]
       W[Worker 入口] --> DO[(BridgeObject<br/>Durable Object + SQLite)]
     end
     Dot[OpenAI dots]
     App <-->|HTTP /api/*| W
-    OAI <-->|REST / SSE / WS /v1/*| W
+    OAI <-->|REST / SSE / WS /v1/* /v1beta/*| W
     Dot -->|MCP /mcp + OAuth| W
     DO -->|Webhook（Alarm 驱动）| Dot
 ```
@@ -144,15 +148,39 @@ with BridgeClient("https://YOUR-WORKER", api_key="YOUR_API_KEY") as bridge:
 
 上游 `examples/` 里的脚本默认从 `bridge.toml` 读取地址，改成上面的 Worker 地址和 `API_KEY` 即可。
 
-**OpenAI 兼容接口**：Base URL `https://YOUR-WORKER/v1`，API key 为 `API_KEY`，model 为 `dots`。
+**模型 API 兼容接口**：在客户端里选对应的 API 格式，按下表填写，API key 统一填 `API_KEY`。
+
+| 客户端里的 API 格式 | Base URL | 密钥的传法 | 模型名 |
+| --- | --- | --- | --- |
+| OpenAI Chat Completions | `https://YOUR-WORKER/v1` | `Authorization: Bearer` | 任意（如 `dots`） |
+| OpenAI Responses | `https://YOUR-WORKER/v1` | `Authorization: Bearer` | 任意 |
+| Anthropic Messages | `https://YOUR-WORKER`（SDK 会自己拼 `/v1/messages`） | `x-api-key` | 任意（如 `claude-sonnet-4-5`） |
+| Gemini API | `https://YOUR-WORKER`（SDK 会自己拼 `/v1beta/models/...`） | `x-goog-api-key` 或 `?key=` | 任意（取自 URL） |
+
+四种格式都接受上表中任一种密钥传法。模型名只会原样回显，不影响结果，所以客户端要求填 `claude-*` / `gemini-*` 也没关系。
 
 ```sh
 curl -s https://YOUR-WORKER/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"dots","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
+curl -s https://YOUR-WORKER/v1/messages \
+  -H "x-api-key: $API_KEY" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" \
+  -d '{"model":"dots","max_tokens":1024,"messages":[{"role":"user","content":"Say hello in one sentence."}]}'
+curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
+  -H "x-goog-api-key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"Say hello in one sentence."}]}]}'
 ```
 
+对所有格式都适用：
+
+- 只转发**最后一条用户消息**中的文本。system 提示、历史消息、图片和文件都会被忽略；图片仅在 OpenAI 两种格式里会报 400。
+- 客户端带的工具定义按 `CONNECTOR_IGNORE_TOOLS` 处理，默认会被丢弃。dots 只返回文本，不会产生 tool call。结构化输出（JSON schema）会返回 400。
+- 流式响应不是逐 token 生成：dots 的进度消息（后接空行）和最终回复各算一块。返回的 token 用量是按"4 个字符 ≈ 1 token"估算的。
+- dots 回复可能要几分钟，客户端的请求超时要设得比 `CONNECTOR_REPLY_TIMEOUT_SECONDS`（默认 600 秒）长。
+
 Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同，包括 `dots.subscribe` / `dots.push` / `dots.push.ack`）。
+
+用官方 SDK 自测（需要 `pip install openai anthropic google-genai`）：设置 `E2E_EXTRA_CMD="python test/sdk_check.py"` 后运行 `node test/e2e.mjs`。
 
 ## 配置
 

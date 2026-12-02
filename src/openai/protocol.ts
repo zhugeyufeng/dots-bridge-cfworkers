@@ -40,7 +40,7 @@ export class ProtocolError extends Error {
   }
 }
 
-function text(content: unknown, param: string): string {
+export function text(content: unknown, param: string): string {
   let value: string;
   if (typeof content === "string") value = content;
   else if (Array.isArray(content)) {
