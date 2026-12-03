@@ -37,10 +37,11 @@ export function stripGuide(instructions: string | null): string | null {
 export function notificationCommand(text: string): string | null {
   const m = NOTIFICATION.exec(text);
   if (!m) return null;
-  // --mine prints in full only what involves this member (one stub line for the rest),
-  // as the Agent Guide asks members to read on wake; it keeps dots' input small.
+  // Not --mine: it prints in full only what the hub marks as concerning this member and
+  // reduces everything else to a one-line stub while still moving the cursor past it, so a
+  // message meant for dots that the hub did not mark (a reply, a follow-up in a topic) would
+  // be lost. A plain read shows every unread message in full; long reads are split (--part).
   let command = m[1];
-  if (!/--mine\b/.test(command)) command += " --mine";
   if (!/--max-bytes\b/.test(command)) command += ` --max-bytes ${READ_BYTES}`;
   return command;
 }

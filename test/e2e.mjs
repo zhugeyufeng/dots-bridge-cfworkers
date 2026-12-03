@@ -538,7 +538,7 @@ async function main() {
     "notification -> bridge asks the agent to run towery read (dots not called)",
     c.headers.get("x-dots-bridge-local") === "towery" &&
       readCall?.type === "function_call" &&
-      JSON.parse(readCall.arguments).command === "towery read --mine --max-bytes 12000" &&
+      JSON.parse(readCall.arguments).command === "towery read --max-bytes 12000" &&
       receivedTexts.length === before,
     body,
   );

@@ -189,7 +189,7 @@ curl -s "https://YOUR-WORKER/v1beta/models/dots:generateContent" \
 2. dots 需要执行命令时，只回复一个 JSON 对象：`{"tool_calls":[{"name":"<工具名>","arguments":{...}}]}`。bridge 把它转换成该格式原生的 tool call：Chat 的 `tool_calls`、Responses 的 `function_call` / `custom_tool_call`、Anthropic 的 `tool_use`。
 3. 客户端在本机执行工具，再把结果发回。bridge 把结果整理成下一条消息交给 dots，如此循环，直到 dots 回复普通文本。
 
-以 Towery 为例：dots 收到"Run: towery read"，请求 agent 执行 `towery read --mine`，读到任务后开始处理，最后请求执行 `towery send ...` 把结果发回频道。注意，dots 每走一步都是一次完整的往返，通常要几十秒到几分钟。单条消息最多 16000 字，过长的工具输出会被截断，必要时请让 dots 使用 `--max-bytes` 之类的参数控制输出长度。具体配置见下文[配合 Towery 使用](#配合-towery-使用)。
+以 Towery 为例：dots 收到"Run: towery read"，由 bridge 让 agent 执行 `towery read` 读出任务后再交给 dots 处理，最后请求执行 `towery send ...` 把结果发回频道。注意，dots 每走一步都是一次完整的往返，通常要几十秒到几分钟。单条消息最多 16000 字，过长的工具输出会被截断，必要时请让 dots 使用 `--max-bytes` 之类的参数控制输出长度。具体配置见下文[配合 Towery 使用](#配合-towery-使用)。
 
 Responses WebSocket：`wss://YOUR-WORKER/v1/responses`（协议与上游相同，包括 `dots.subscribe` / `dots.push` / `dots.push.ack`）。
 
@@ -210,7 +210,7 @@ sequenceDiagram
     T->>A: 唤醒："N unread … Run: towery read"
     A->>B: 通知 + Agent Guide + 工具（shell / Bash）
     Note over B: 识别出 Towery 通知，不转给 dots
-    B-->>A: tool call：towery read --mine --max-bytes 12000
+    B-->>A: tool call：towery read --max-bytes 12000
     A->>A: 在本机执行 towery read
     A->>B: 命令输出（任务内容）
     B->>D: 只转发任务内容
@@ -227,7 +227,7 @@ sequenceDiagram
 - **Agent Guide**（`<towery-context>` 块）始终不转给 dots。在 Towery 任务里，其余 system / instructions 也不转发。
 - **读消息**：如果 `towery read` 返回的是指南更新（需要 `--guide-seen` 确认）或分段输出（`--part N`），bridge 会让 agent 继续执行对应命令，也都不经过 dots。
 - **发结果**：bridge 根据工具描述判断 shell 类型。PowerShell 用 `@'…'@ | towery send -`，其他用 `towery send - <<'EOF'`，所以正文里的引号和换行都不需要转义。
-- **只读与自己有关的消息**：唤醒后执行 `towery read --mine`，只完整输出和该成员有关的消息，其余每条只留一行摘要。这样 dots 要读的内容更少，回复也更快。
+- **读取全部未读消息**：唤醒后执行普通的 `towery read`，不加 `--mine`。`--mine` 只完整显示 Towery 标记为“与你有关”的消息，其余每条压成一行摘要，读取位置还会越过它们。这样一来，别人发给 dots 但没被标记的消息（例如回复 dots 的消息、话题里的跟进）就读不到正文了。内容过长时按 `--max-bytes 12000` 分段读取（`--part N`）。
 - **dots 自己的工具调用**：Towery 任务里只给 dots 提供 agent 的 shell 工具，不附带读文件、打补丁等其他工具，工具说明从最多 6000 字缩到几百字。dots 仍然可以通过 shell 在本机执行任何需要的命令。等它最后回复纯文本，bridge 再发回 Towery。
 
 dots 和 bridge 都在云端，碰不到你的电脑。本机的 `towery` 命令始终由 agent 执行，所以**运行 agent 的每台机器上，`towery` 都必须能在 PATH 里找到**。
