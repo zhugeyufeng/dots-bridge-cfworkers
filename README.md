@@ -130,6 +130,30 @@ Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面�
 curl -s https://YOUR-WORKER/api/subscriptions -H "Authorization: Bearer $API_KEY"
 ```
 
+管理页面“连接 dots”页的“频道使用说明”卡片里，这段订阅指令和下面的发送、接收示例都可以直接复制；输入频道名后会自动替换。
+
+#### 频道（channel）怎么用
+
+频道是应用和 dot 之间的“收件地址”。dot 订阅了哪个频道，应用发到这个频道的消息才会投递给它。
+
+| 场景 | 做法 |
+| --- | --- |
+| 只用一个 dot | 全部用默认的 `default`，不用特别设置 |
+| 按来源分开任务（工作 / 个人、不同应用） | 每个来源用一个频道，例如 `work`、`personal`。让 dot 分别订阅（把上面的指令里 `channel="default"` 改成对应名字，发给 dot），应用发消息时带上 `"channel"` |
+| 多个 dot 各管一摊 | 每个 dot 订阅自己的频道。同一频道有多个订阅时，发消息需要带 `subscription_id` |
+| 模型 API 兼容接口 / Towery 成员 | 走 `CONNECTOR_CHANNEL`（默认 `default`），dot 必须订阅这个频道，否则请求会返回 409 |
+
+- **频道名**：1–128 个字母、数字、下划线、点或连字符。
+- **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 dot 订阅的频道会返回 409 `no_subscription`。
+- **有效期**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（默认 24 小时），到期前需要续订（订阅结果里的 `refreshBefore`）。订阅不见了，就把订阅指令再发给 dot 一次。
+- **接收 dot 主动发来的消息**：dot 用 `send_to_app` 发消息（需要你授权它这样做），应用按频道拉取：
+
+```sh
+curl -s "https://YOUR-WORKER/api/received?channel=work&after=0" -H "Authorization: Bearer $API_KEY"
+```
+
+`after` 填上次拿到的最大 `sequence`。也可以用 `GET /api/consumers/<名字>?channel=work` 和 `POST /api/consumers/<名字>/ack` 让 bridge 记录读取位置，或者连 Responses WebSocket 发 `dots.subscribe` 接收实时推送（频道为 `CONNECTOR_CHANNEL`）。
+
 ### 6. 使用
 
 **HTTP API**（与上游一致，详见上游 [HTTP API 参考](https://github.com/uezo/dots-bridge/blob/main/docs/reference.md#http-api)）：

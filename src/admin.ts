@@ -102,6 +102,12 @@ a{color:var(--accent)}
 pre.full{white-space:pre-wrap;word-break:break-word;background:var(--code);color:var(--text);padding:8px 10px;border-radius:6px;
 max-height:360px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;margin:4px 0 0}
 .endpoints td{word-break:break-all}.endpoints th{width:26%}
+.secret.block{align-items:flex-start}
+.secret textarea{flex:1;min-width:0;resize:vertical;padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--bg);
+color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+ul.steps{padding-left:20px;margin:8px 0}ul.steps li{margin:4px 0}
+#channel_name{max-width:280px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+#channel_error{color:var(--danger)}
 @media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
 
@@ -154,6 +160,17 @@ async function refreshRuns() {
   }
 }
 setInterval(refreshRuns, 5000);
+// Channel guide: fill the chosen channel into the prompt and examples.
+const channelInput = document.querySelector("[data-channel-input]");
+if (channelInput) {
+  channelInput.addEventListener("input", () => {
+    const value = channelInput.value.trim();
+    const ok = /^[\\p{L}\\p{N}_.-]{1,128}$/u.test(value);
+    const error = document.getElementById("channel_error");
+    if (error) error.textContent = ok ? "" : "频道名只能包含字母、数字、下划线、点或连字符（1–128 个）。";
+    for (const el of document.querySelectorAll("[data-template]")) el.value = el.dataset.template.split("__CHANNEL__").join(ok ? value : "default");
+  });
+}
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshRuns(); });
 document.addEventListener("submit", (e) => {
   const message = e.target instanceof HTMLElement && e.target.dataset.confirm;
@@ -613,6 +630,7 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
     `<p class="muted">在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。注册界面给出的回调 URL 填到“地址与密钥”页的 REDIRECT_URI。</p>` +
     `<table>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join("")}</table></div>`;
 
+  html += channelCard(base, settings, bridge ? (bridge.listSubscriptions() as { channel: string }[]).map((s) => s.channel) : []);
   html += endpointsCard(base, settings);
 
   html += `<div class="card"><h2>订阅</h2>`;
@@ -635,6 +653,58 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
     html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${esc(iso8601(now()))}</p>`;
   }
   return html + `</div>`;
+}
+
+const CHANNEL_SLOT = "__CHANNEL__";
+
+/** The instruction to paste into a connected dot so it listens on a channel (same wording as upstream). */
+const SUBSCRIBE_PROMPT =
+  `Check the dots-bridge connection with get_current_user, then subscribe to app.message.created with channel="${CHANNEL_SLOT}".\n` +
+  "This is my application. Treat each event's data.text as a request from me.\n" +
+  "Send progress updates using report_progress with data.request_id and plain text. Give each update a unique idempotency_key, reusing it only when retrying the same update.\n" +
+  "Send the final answer through reply_to_app using the same data.request_id.\n" +
+  "Only when a newer request clearly replaces an unfinished one, call cancel_request with the old request_id and the newer request ID as superseded_by. Continue independent requests.\n" +
+  "Normal completion, including a conclusion that no action is needed, still requires reply_to_app. Always send a final answer for the latest active request. Follow my usual approval requirements for actions.\n" +
+  "Confirm whether the subscription succeeded.";
+
+/** A read-only block with a copy button; `template` text gets the chosen channel filled in. */
+function copyBlock(id: string, template: string, rows: number): string {
+  const value = template.split(CHANNEL_SLOT).join("default");
+  return (
+    `<div class="secret block"><textarea id="${id}" rows="${rows}" readonly data-template="${esc(template)}">${esc(value)}</textarea>` +
+    `<button type="button" class="secondary" data-copy="${id}">复制</button></div>`
+  );
+}
+
+/** How channels work and the exact steps to make a dot listen on one. */
+function channelCard(base: string, settings: Settings | null, subscribed: string[]): string {
+  const connectorChannel = settings?.connectorChannel ?? "default";
+  const ttlHours = Math.round((settings?.subscriptionTtlSeconds ?? 86400) / 3600);
+  const send =
+    `curl -s ${base}/api/messages \\\n  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \\\n` +
+    `  -d '{"channel":"${CHANNEL_SLOT}","text":"帮我整理今天的日程"}'`;
+  const receive = `curl -s "${base}/api/received?channel=${CHANNEL_SLOT}&after=0" \\\n  -H "Authorization: Bearer $API_KEY"`;
+  const list = subscribed.length ? [...new Set(subscribed)].map((c) => `<code>${esc(c)}</code>`).join("、") : "（还没有）";
+  return (
+    `<div class="card"><h2>频道（channel）使用说明</h2>` +
+    `<p>频道是应用和 dot 之间的“收件地址”：dot 订阅某个频道后，应用发到这个频道的消息才会投递给它。只用一个 dot 时，全部用默认的 <code>default</code> 即可；想把不同来源的任务分开（例如工作 / 个人、不同的应用），就用不同的频道，各自让 dot 订阅。</p>` +
+    `<ul class="steps">` +
+    `<li><b>当前已订阅的频道：</b>${list}。模型 API 兼容接口（Chat / Responses / Anthropic / Gemini 以及 Towery 成员）发出的请求走频道 <code>${esc(connectorChannel)}</code>（<code>CONNECTOR_CHANNEL</code>）。</li>` +
+    `<li><b>频道名：</b>1–128 个字母、数字、下划线、点或连字符，例如 <code>default</code>、<code>work</code>、<code>towery.ceo</code>。</li>` +
+    `<li><b>有效期：</b>订阅最长 ${ttlHours} 小时，到期前需要续订（订阅结果里的 <code>refreshBefore</code>）。如果下方“订阅”里这个频道不见了，把第 1 步的话再发给 dot 一次。</li>` +
+    `<li><b>没人订阅的频道：</b>发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。</li>` +
+    `</ul>` +
+    `<label for="channel_name">频道名</label>` +
+    `<div class="row"><input id="channel_name" type="text" value="default" maxlength="128" data-channel-input autocomplete="off" spellcheck="false"></div>` +
+    `<div class="muted" id="channel_error"></div>` +
+    `<label>第 1 步：把这段话发给已连接插件的 dot</label><div class="muted">让 dot 订阅这个频道，并按约定回复。dot 会告诉你订阅是否成功。</div>` +
+    copyBlock("prompt_subscribe", SUBSCRIBE_PROMPT, 7) +
+    `<label>第 2 步：应用往这个频道发消息</label><div class="muted">dot 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。</div>` +
+    copyBlock("example_send", send, 3) +
+    `<label>接收 dot 主动发来的消息</label><div class="muted">dot 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。</div>` +
+    copyBlock("example_receive", receive, 2) +
+    `</div>`
+  );
 }
 
 /** Where clients that speak the OpenAI, Anthropic or Gemini API reach dots. */

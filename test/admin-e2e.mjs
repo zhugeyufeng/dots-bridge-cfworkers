@@ -70,6 +70,14 @@ check("overview page has the menu", ["/admin/connect", "/admin/config", "/admin/
 html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
 check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 dots/.test(html), html);
 check(
+  "connect page explains channels with a ready-to-paste subscribe prompt",
+  html.includes("频道（channel）使用说明") &&
+    /<textarea id="prompt_subscribe"[^>]*data-template="[^"]*channel=&quot;__CHANNEL__&quot;[^"]*">[^<]*channel=&quot;default&quot;/.test(html) &&
+    html.includes('id="example_send"') &&
+    html.includes('id="example_receive"'),
+  html.slice(html.indexOf("频道（channel）"), html.indexOf("频道（channel）") + 800),
+);
+check(
   "connect page lists the model API endpoints",
   inputValue(html, "ep_chat") === `${BASE}/v1` && inputValue(html, "ep_anthropic") === BASE && html.includes(`${BASE}/v1beta/models/`),
   html.slice(html.indexOf("模型 API"), html.indexOf("模型 API") + 600),
