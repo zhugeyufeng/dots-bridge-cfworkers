@@ -82,7 +82,7 @@ npx wrangler deploy
    | 页面 | 地址 | 内容 |
    | --- | --- | --- |
    | 概览 | `/admin` | 网桥状态和待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
-   | 连接 dots | `/admin/connect` | 填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；查看和删除订阅，OAuth 授权数 |
+   | 连接 dots | `/admin/connect` | 填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**续期** / 全部续期或删除订阅，OAuth 授权数 |
    | 地址与密钥 | `/admin/config` | 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`（保存后立即生效，无需重新部署）；查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY` |
    | 维护 | `/admin/maintenance` | 清理旧请求，撤销全部 OAuth 凭据和订阅 |
 
@@ -122,6 +122,7 @@ Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面�
 > Send the final answer through reply_to_app using the same data.request_id.
 > Only when a newer request clearly replaces an unfinished one, call cancel_request with the old request_id and the newer request ID as superseded_by. Continue independent requests.
 > Normal completion, including a conclusion that no action is needed, still requires reply_to_app. Always send a final answer for the latest active request. Follow my usual approval requirements for actions.
+> Keep this subscription active: before its refreshBefore time, subscribe to app.message.created with channel="default" again to renew it (set yourself a reminder if you can).
 > Confirm whether the subscription succeeded.
 
 检查订阅（替代 `dots-bridge subscriptions`）：
@@ -145,7 +146,12 @@ curl -s https://YOUR-WORKER/api/subscriptions -H "Authorization: Bearer $API_KEY
 
 - **频道名**：1–128 个字母、数字、下划线、点或连字符。
 - **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 dot 订阅的频道会返回 409 `no_subscription`。
-- **有效期**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（默认 24 小时），到期前需要续订（订阅结果里的 `refreshBefore`）。订阅不见了，就把订阅指令再发给 dot 一次。
+- **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限），到期前可以续订，订阅 ID 不变，排队的任务照常投递：
+  - dot 用同一个频道再订阅一次。上面的指令已经要求它在 `refreshBefore` 之前自己续订；
+  - 或者在管理页面“连接 dots”→“订阅”里点“续期”或“全部续期”，由网桥把到期时间改为现在起 7 天，不需要 dot 参与；
+  - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄。
+
+  **已经过期的订阅不能续期**，过期后应用发消息会返回 409。这时把订阅指令再发给 dot 一次即可，过期前未完成的请求会被取消。
 - **接收 dot 主动发来的消息**：dot 用 `send_to_app` 发消息（需要你授权它这样做），应用按频道拉取：
 
 ```sh
@@ -383,7 +389,7 @@ curl -s https://YOUR-WORKER/api/messages/req_… -H "Authorization: Bearer $API_
 | `redirect_uri` | 管理页面，或 `REDIRECT_URI` | 空 | dots 注册界面给出的回调 URL |
 | `client_id` | `CLIENT_ID` | `dots-bridge` | |
 | `owner_user_id` | `OWNER_USER_ID` | `owner` | |
-| `subscription_ttl_seconds` | `SUBSCRIPTION_TTL_SECONDS` | `86400` | 订阅默认/最大有效期 |
+| `subscription_ttl_seconds` | `SUBSCRIPTION_TTL_SECONDS` | `604800`（7 天，上限；未设置时为 `86400`） | 订阅默认/最大有效期，也是管理页面“续期”延长到的时长 |
 | `reply_timeout_seconds` | `REPLY_TIMEOUT_SECONDS` | `3600` | 请求接受进度与回复的时限 |
 | `max_delivery_attempts` | `MAX_DELIVERY_ATTEMPTS` | `5` | |
 | `retry_base_seconds` | `RETRY_BASE_SECONDS` | `1` | 指数退避基数 |

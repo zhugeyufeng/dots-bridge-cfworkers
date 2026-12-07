@@ -20,7 +20,8 @@
     "REDIRECT_URI": "",
     "CLIENT_ID": "dots-bridge",
     "OWNER_USER_ID": "owner",
-    "SUBSCRIPTION_TTL_SECONDS": "86400",
+    // Longest a dot's subscription lasts before it must be renewed (max 604800 = 7 days).
+    "SUBSCRIPTION_TTL_SECONDS": "604800",
     "REPLY_TIMEOUT_SECONDS": "3600",
     "MAX_DELIVERY_ATTEMPTS": "5",
     "RETRY_BASE_SECONDS": "1",

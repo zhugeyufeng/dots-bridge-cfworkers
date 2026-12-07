@@ -734,6 +734,29 @@ async function main() {
   check("dots.push.acked", acked?.message_id === push?.message?.id, acked);
   ws.close();
 
+  console.log("Subscription renewal");
+  // The dot renews by subscribing again; here it asks for a short lifetime so it is about to expire.
+  r = await rpc("events/subscribe", { name: "app.message.created", arguments: {}, delivery: { mode: "webhook", url: HOOK_URL, secret: SECRET }, ttlMs: 60000 });
+  check("subscribing again keeps the same subscription", r.result?.id === subId, r);
+  const adminPost = (path, form, cookie = "") =>
+    fetch(BASE + path, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: BASE, ...(cookie ? { cookie } : {}) },
+      body: new URLSearchParams(form),
+    });
+  const adminCookie = ((await adminPost("/admin/login", { owner_key: OWNER_KEY })).headers.get("set-cookie") ?? "").split(";")[0];
+  let adminHtml = await (await fetch(BASE + "/admin", { headers: { cookie: adminCookie } })).text();
+  check("overview warns about the expiring subscription", /频道 default 的订阅将在 \d+ 分后到期/.test(adminHtml), adminHtml.slice(adminHtml.indexOf("<h2>状态"), adminHtml.indexOf("<h2>状态") + 600));
+  adminHtml = await (await fetch(BASE + "/admin/connect", { headers: { cookie: adminCookie } })).text();
+  check("connect page marks it as expiring soon", /badge warn">剩余 \d+ 分/.test(adminHtml) && adminHtml.includes('action="/admin/renew"'));
+  const renewRes = await adminPost("/admin/renew", { id: "all" }, adminCookie);
+  check("renew all from the admin page", renewRes.status === 303 && (renewRes.headers.get("location") ?? "").includes("ok="), renewRes.headers.get("location"));
+  a = await api("GET", "/api/subscriptions");
+  check("renewed to the full lifetime (7 days)", Date.parse(a.data?.subscriptions?.[0]?.expires_at) - Date.now() > 6.9 * 86400 * 1000, a.data);
+  adminHtml = await (await fetch(BASE + "/admin", { headers: { cookie: adminCookie } })).text();
+  check("warning gone after renewal", !adminHtml.includes("的订阅将在"));
+
   console.log("Maintenance");
   a = await api("POST", "/api/admin/prune", { days: 30 });
   check("prune endpoint", a.status === 200 && typeof a.data.deleted === "number", a.data);

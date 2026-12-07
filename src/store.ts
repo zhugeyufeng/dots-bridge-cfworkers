@@ -266,6 +266,17 @@ export class Store {
     );
   }
 
+  /**
+   * Push active subscriptions' expiry out to `expiresAt` (admin "续期"); `id` null renews all.
+   * Expired ones are left alone: a lapsed subscription must be re-created by the dot.
+   */
+  renewSubscriptions(owner: string, id: string | null, expiresAt: number): number {
+    return this.run(
+      "UPDATE subscriptions SET expires_at=? WHERE owner=? AND expires_at>? AND expires_at<?" + (id === null ? "" : " AND id=?"),
+      ...[expiresAt, owner, now(), expiresAt, ...(id === null ? [] : [id])],
+    );
+  }
+
   deleteSubscription(id: string, owner: string): void {
     this.tx(() => {
       if (!this.first("SELECT id FROM subscriptions WHERE id=? AND owner=?", id, owner)) return;

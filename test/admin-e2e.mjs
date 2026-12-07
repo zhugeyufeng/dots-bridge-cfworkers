@@ -70,6 +70,11 @@ check("overview page has the menu", ["/admin/connect", "/admin/config", "/admin/
 html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
 check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 dots/.test(html), html);
 check(
+  "connect page times are browser-local <time> tags, with the zone named",
+  /当前时间：<time datetime="[^"]+Z">/.test(html) && html.includes("<span data-tz>"),
+  html.slice(html.indexOf("当前时间"), html.indexOf("当前时间") + 120),
+);
+check(
   "connect page explains channels with a ready-to-paste subscribe prompt",
   html.includes("频道（channel）使用说明") &&
     /<textarea id="prompt_subscribe"[^>]*data-template="[^"]*channel=&quot;__CHANNEL__&quot;[^"]*">[^<]*channel=&quot;default&quot;/.test(html) &&

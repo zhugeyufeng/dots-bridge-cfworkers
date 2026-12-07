@@ -108,15 +108,28 @@ color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 ul.steps{padding-left:20px;margin:8px 0}ul.steps li{margin:4px 0}
 #channel_name{max-width:280px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 #channel_error{color:var(--danger)}
+.tz{margin-top:24px;text-align:center}
 @media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
 
 const SCRIPT = `
+// Every time on the page is shown in the browser's time zone (the server sends UTC).
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+function zoneLabel() {
+  const minutes = -new Date().getTimezoneOffset();
+  const sign = minutes >= 0 ? "+" : "-";
+  const abs = Math.abs(minutes);
+  const offset = "UTC" + sign + Math.floor(abs / 60) + (abs % 60 ? ":" + String(abs % 60).padStart(2, "0") : "");
+  return zone ? zone + "（" + offset + "）" : offset;
+}
 function localTimes(root) {
   for (const t of root.querySelectorAll("time[datetime]")) {
     const d = new Date(t.getAttribute("datetime"));
-    if (!isNaN(d)) t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+    if (isNaN(d)) continue;
+    t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+    t.title = d.toLocaleString("zh-CN", { hour12: false, timeZoneName: "long" });
   }
+  for (const el of root.querySelectorAll("[data-tz]")) el.textContent = zoneLabel();
 }
 localTimes(document);
 // Same format as the server's duration()
@@ -377,6 +390,19 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
       ctx.revokeAll(request);
       return redirect("/admin/maintenance?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
     }
+    case "/admin/renew": {
+      if (!ctx.bridge || !ctx.settings) return redirect("/admin/connect");
+      const id = form.get("id") ?? "";
+      if (!id) return redirect("/admin/connect");
+      const ttl = ctx.settings.subscriptionTtlSeconds;
+      const renewed = store.renewSubscriptions(ctx.bridge.ownerUserId, id === "all" ? null : id, now() + ttl);
+      return redirect(
+        "/admin/connect?" +
+          (renewed
+            ? "ok=" + encodeURIComponent(`已续期 ${renewed} 个订阅，现在起 ${remaining(ttl)}后到期。`)
+            : "err=" + encodeURIComponent("没有可续期的订阅：已过期的订阅需要让 dot 重新订阅，刚续期过的订阅不会再延长。")),
+      );
+    }
     case "/admin/unsubscribe": {
       const id = form.get("id") ?? "";
       if (ctx.bridge && id) {
@@ -587,7 +613,8 @@ function layout(active: PageId, url: URL, body: string): string {
     `<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">退出登录</button></form></header>` +
     (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
     (err ? `<div class="notice err">${esc(err)}</div>` : "") +
-    body
+    body +
+    `<p class="muted tz">页面上的时间按浏览器所在时区显示：<span data-tz>UTC</span>。API 返回的时间仍是 UTC（ISO 8601）。</p>`
   );
 }
 
@@ -598,7 +625,16 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
   if (missing.length) todo.push(`缺少密钥：${missing.join("、")}（到“地址与密钥”页生成）`);
   if (!resolve(env, stored, "REDIRECT_URI").value) todo.push("尚未设置 REDIRECT_URI（OAuth 回调地址），dots 无法完成连接");
   if (!resolve(env, stored, "PUBLIC_BASE_URL").value) todo.push(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`);
-  if (ctx.bridge && !ctx.bridge.listSubscriptions().length) todo.push("dots 还没有订阅 app.message.created，任务发不出去（见“连接 dots”页）");
+  if (ctx.bridge) {
+    const subs = ctx.store.subscriptions(ctx.bridge.ownerUserId);
+    const ttl = ctx.settings?.subscriptionTtlSeconds ?? 86400;
+    if (!subs.length) todo.push("dots 还没有订阅 app.message.created，任务发不出去（见“连接 dots”页）");
+    for (const s of subs) {
+      if (expiringSoon(s.expires_at - now(), ttl)) {
+        todo.push(`频道 ${s.channel} 的订阅将在 ${remaining(s.expires_at - now())}后到期，到“连接 dots”页续期`);
+      }
+    }
+  }
   let html = `<div class="card"><h2>状态</h2>`;
   html += configError ? `<div class="notice err">配置错误：${esc(configError)}</div>` : `<div class="notice ok">网桥运行正常。</div>`;
   if (todo.length) html += `<ul>${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
@@ -636,24 +672,48 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
   html += `<div class="card"><h2>订阅</h2>`;
   if (!bridge) html += `<p class="muted">完成配置后显示。</p>`;
   else {
-    const subs = bridge.listSubscriptions() as { id: string; channel: string; expires_at: string }[];
+    const subs = ctx.store.subscriptions(bridge.ownerUserId);
+    const ttl = settings?.subscriptionTtlSeconds ?? 86400;
     if (!subs.length) {
-      html += `<p class="muted">暂无有效订阅。连接插件后，请让 dot 订阅 <code>app.message.created</code>（channel="default"）。</p>`;
+      html += `<p class="muted">暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 dot。订阅过期后也需要这样重新订阅。</p>`;
     } else {
-      html += `<table><tr><th>ID / 频道</th><td>到期时间</td></tr>`;
+      html += `<table><tr><th>ID / 频道</th><td>到期</td></tr>`;
       for (const s of subs) {
+        const left = s.expires_at - now();
+        const soon = expiringSoon(left, ttl);
         html +=
           `<tr><th><span class="mono">${esc(s.id.slice(0, 16))}…</span><br>${esc(s.channel)}</th>` +
-          `<td>${esc(s.expires_at)} <form class="inline" method="post" action="/admin/unsubscribe" data-confirm="确定删除这个订阅？未投递的请求会被取消。"><input type="hidden" name="id" value="${esc(s.id)}">` +
-          `<button class="danger" type="submit">删除</button></form></td></tr>`;
+          `<td>${timeTag(s.expires_at)} <span class="badge ${soon ? "warn" : "ok"}">剩余 ${esc(remaining(left))}</span>` +
+          `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="${esc(s.id)}">` +
+          `<button class="secondary small" type="submit">续期 ${esc(remaining(ttl))}</button></form>` +
+          `<form class="inline" method="post" action="/admin/unsubscribe" data-confirm="确定删除这个订阅？未投递的请求会被取消。"><input type="hidden" name="id" value="${esc(s.id)}">` +
+          `<button class="danger small" type="submit">删除</button></form></div></td></tr>`;
       }
       html += `</table>`;
+      html +=
+        `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="all">` +
+        `<button class="secondary" type="submit">全部续期</button></form></div>` +
+        `<p class="muted">续期把到期时间改为现在起 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>），由网桥直接完成，不需要 dot 参与。已经过期的订阅无法续期，需要让 dot 重新订阅。若 dot 的回调地址已失效，投递时会收到 410，网桥会自动删除该订阅。</p>`;
     }
     const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
-    html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${esc(iso8601(now()))}</p>`;
+    html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${timeTag(now())}</p>`;
   }
   return html + `</div>`;
 }
+
+/** "6 天 23 小时", "5 小时 12 分", "12 分" */
+function remaining(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return h ? `${d} 天 ${h} 小时` : `${d} 天`;
+  if (h) return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
+  return `${Math.max(1, m)} 分`;
+}
+
+/** Warn when less than a day (or a quarter of the lifetime, for short lifetimes) is left. */
+const expiringSoon = (left: number, ttl: number) => left < Math.min(86400, ttl / 4);
 
 const CHANNEL_SLOT = "__CHANNEL__";
 
@@ -665,6 +725,7 @@ const SUBSCRIBE_PROMPT =
   "Send the final answer through reply_to_app using the same data.request_id.\n" +
   "Only when a newer request clearly replaces an unfinished one, call cancel_request with the old request_id and the newer request ID as superseded_by. Continue independent requests.\n" +
   "Normal completion, including a conclusion that no action is needed, still requires reply_to_app. Always send a final answer for the latest active request. Follow my usual approval requirements for actions.\n" +
+  `Keep this subscription active: before its refreshBefore time, subscribe to app.message.created with channel="${CHANNEL_SLOT}" again to renew it (set yourself a reminder if you can).\n` +
   "Confirm whether the subscription succeeded.";
 
 /** A read-only block with a copy button; `template` text gets the chosen channel filled in. */
@@ -679,7 +740,7 @@ function copyBlock(id: string, template: string, rows: number): string {
 /** How channels work and the exact steps to make a dot listen on one. */
 function channelCard(base: string, settings: Settings | null, subscribed: string[]): string {
   const connectorChannel = settings?.connectorChannel ?? "default";
-  const ttlHours = Math.round((settings?.subscriptionTtlSeconds ?? 86400) / 3600);
+  const ttl = settings?.subscriptionTtlSeconds ?? 86400;
   const send =
     `curl -s ${base}/api/messages \\\n  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \\\n` +
     `  -d '{"channel":"${CHANNEL_SLOT}","text":"帮我整理今天的日程"}'`;
@@ -691,14 +752,14 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
     `<ul class="steps">` +
     `<li><b>当前已订阅的频道：</b>${list}。模型 API 兼容接口（Chat / Responses / Anthropic / Gemini 以及 Towery 成员）发出的请求走频道 <code>${esc(connectorChannel)}</code>（<code>CONNECTOR_CHANNEL</code>）。</li>` +
     `<li><b>频道名：</b>1–128 个字母、数字、下划线、点或连字符，例如 <code>default</code>、<code>work</code>、<code>towery.ceo</code>。</li>` +
-    `<li><b>有效期：</b>订阅最长 ${ttlHours} 小时，到期前需要续订（订阅结果里的 <code>refreshBefore</code>）。如果下方“订阅”里这个频道不见了，把第 1 步的话再发给 dot 一次。</li>` +
+    `<li><b>有效期与续订：</b>订阅最长 ${esc(remaining(ttl))}。到期前可以续订：dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“续期”。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 dot。</li>` +
     `<li><b>没人订阅的频道：</b>发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。</li>` +
     `</ul>` +
     `<label for="channel_name">频道名</label>` +
     `<div class="row"><input id="channel_name" type="text" value="default" maxlength="128" data-channel-input autocomplete="off" spellcheck="false"></div>` +
     `<div class="muted" id="channel_error"></div>` +
     `<label>第 1 步：把这段话发给已连接插件的 dot</label><div class="muted">让 dot 订阅这个频道，并按约定回复。dot 会告诉你订阅是否成功。</div>` +
-    copyBlock("prompt_subscribe", SUBSCRIBE_PROMPT, 7) +
+    copyBlock("prompt_subscribe", SUBSCRIBE_PROMPT, 8) +
     `<label>第 2 步：应用往这个频道发消息</label><div class="muted">dot 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。</div>` +
     copyBlock("example_send", send, 3) +
     `<label>接收 dot 主动发来的消息</label><div class="muted">dot 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。</div>` +
