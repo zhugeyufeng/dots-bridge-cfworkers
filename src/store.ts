@@ -108,6 +108,7 @@ export interface RecentRun {
   request_id: string;
   channel: string;
   text: string;
+  reply: string | null;
   metadata: string;
   created_at: number;
   expires_at: number;
@@ -629,7 +630,7 @@ export class Store {
   /** The most recent requests, newest first, for the admin page's run history. */
   recentRuns(limit: number): RecentRun[] {
     return this.all<RecentRun>(
-      "SELECT request_id, channel, text, metadata, created_at, expires_at, replied_at, delivery_status, attempts, " +
+      "SELECT request_id, channel, text, reply, metadata, created_at, expires_at, replied_at, delivery_status, attempts, " +
         "status_code, error, reply_cancelled, superseded_by, " +
         "(SELECT min(received_at) FROM received_messages r WHERE r.request_id=m.request_id AND r.kind='progress') AS first_progress_at " +
         "FROM messages m ORDER BY created_at DESC LIMIT ?",

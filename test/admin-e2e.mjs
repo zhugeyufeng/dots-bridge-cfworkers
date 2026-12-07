@@ -66,8 +66,18 @@ const login = cookieOf(res);
 check("login sets a session cookie", res.status === 303 && login.startsWith("dots_admin="));
 res = await fetch(BASE + "/admin", { headers: { cookie: login } });
 html = await res.text();
-check("dashboard shows the MCP URL", html.includes(`${BASE}/mcp`), html);
-check("dashboard shows the API key", inputValue(html, "api_key") === apiKey);
+check("overview page has the menu", ["/admin/connect", "/admin/config", "/admin/maintenance"].every((p) => html.includes(`href="${p}"`)) && /class="active"[^>]*>概览/.test(html), html.slice(0, 800));
+html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
+check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 dots/.test(html), html);
+check(
+  "connect page lists the model API endpoints",
+  inputValue(html, "ep_chat") === `${BASE}/v1` && inputValue(html, "ep_anthropic") === BASE && html.includes(`${BASE}/v1beta/models/`),
+  html.slice(html.indexOf("模型 API"), html.indexOf("模型 API") + 600),
+);
+html = await (await fetch(BASE + "/admin/config", { headers: { cookie: login } })).text();
+check("config page shows the API key", inputValue(html, "api_key") === apiKey);
+html = await (await fetch(BASE + "/admin/maintenance", { headers: { cookie: login } })).text();
+check("maintenance page has prune and revoke", html.includes('action="/admin/prune"') && html.includes('action="/admin/revoke"'));
 
 console.log("Settings");
 res = await post("/admin/settings", { PUBLIC_BASE_URL: "not a url", REDIRECT_URI: "" }, { cookie: login });
@@ -76,7 +86,8 @@ res = await post("/admin/settings", { PUBLIC_BASE_URL: BASE + "/", REDIRECT_URI:
 check("settings saved", res.status === 303 && res.headers.get("location").includes("ok="));
 body = await (await fetch(BASE + "/.well-known/oauth-authorization-server")).json();
 check("PUBLIC_BASE_URL takes effect", body.token_endpoint === BASE + "/token", JSON.stringify(body));
-res = await fetch(BASE + "/admin", { headers: { cookie: login } });
+check("settings redirect back to the config page", res.headers.get("location").startsWith("/admin/config?"));
+res = await fetch(BASE + "/admin/config", { headers: { cookie: login } });
 html = await res.text();
 check("REDIRECT_URI from env is read-only", /id="REDIRECT_URI"[^>]*disabled/.test(html));
 
@@ -106,10 +117,20 @@ console.log("\nRecent runs on the dashboard (after the e2e run)");
 res = await post("/admin/login", { owner_key: ownerKey }).catch(() => post("/admin/login", { owner_key: ownerKey }));
 const again = cookieOf(res);
 html = await (await fetch(BASE + "/admin", { headers: { cookie: again } })).text();
-const runsSection = html.slice(html.indexOf("<h2>最近运行</h2>"), html.indexOf("<h2>在 dots 中注册插件</h2>"));
+const runsSection = html.slice(html.indexOf('<div class="card" id="runs"'));
 const rows = (runsSection.match(/<tr><td><time/g) ?? []).length;
-check("dashboard shows the recent runs card", runsSection.startsWith("<h2>最近运行</h2>"), html.slice(0, 500));
+check("overview shows the live recent-runs card", runsSection.startsWith('<div class="card" id="runs" data-src="/admin/runs"'), html.slice(0, 500));
 check("five recent runs listed", rows === 5, runsSection.slice(0, 800));
 check("run status and duration stats shown", /最近一次任务/.test(runsSection) && /平均耗时/.test(runsSection) && /\d+(\.\d)? 秒/.test(runsSection), runsSection.slice(0, 800));
+check(
+  "replies shown: summary line and full text",
+  (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">dots 的回复<\/div><pre class="full">/g) ?? []).length === 5,
+  runsSection.slice(0, 1500),
+);
+res = await fetch(BASE + "/admin/runs", { headers: { cookie: again } });
+const fragment = await res.text();
+check("runs fragment for live refresh", res.status === 200 && fragment.startsWith('<div class="card" id="runs"') && !fragment.includes("<html"), fragment.slice(0, 300));
+res = await fetch(BASE + "/admin/runs");
+check("runs fragment needs a session", !(await res.text()).startsWith('<div class="card" id="runs"'));
 console.log(`\nadmin: ${passes} passed, ${failures} failed`);
 process.exit(failures || run.status ? 1 : 0);

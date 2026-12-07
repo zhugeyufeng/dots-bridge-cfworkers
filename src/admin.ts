@@ -84,13 +84,77 @@ td{word-break:break-all}
 .stats{display:flex;gap:24px;flex-wrap:wrap;margin:4px 0 12px}.stats div{font-size:13px;color:var(--muted)}
 .stats b{display:block;font-size:20px;color:var(--text);font-variant-numeric:tabular-nums}
 form.inline{display:inline}
+header.top{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:20px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+.brand{font-weight:700;font-size:18px}
+nav{display:flex;gap:4px;flex:1;overflow-x:auto;-webkit-overflow-scrolling:touch}
+nav a{padding:6px 12px;border-radius:7px;color:var(--muted);text-decoration:none;white-space:nowrap;font-size:14px}
+nav a:hover{background:var(--code);color:var(--text)}
+nav a.active{background:var(--accent);color:var(--accent-text)}
+button.small{padding:5px 10px;font-size:13px}
+.card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.live{font-size:12px;color:var(--muted)}.live::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px}
+.live.stale::before{background:var(--danger)}
+a{color:var(--accent)}
+.runs .reply{color:var(--text);opacity:.85;margin-top:2px}
+.runs tr.more td{border-top:none;padding-top:0;white-space:normal}
+.runs details{margin-top:-2px}.runs summary{cursor:pointer;color:var(--accent);font-size:13px}
+.full-label{font-size:12px;color:var(--muted);margin-top:8px}
+pre.full{white-space:pre-wrap;word-break:break-word;background:var(--code);color:var(--text);padding:8px 10px;border-radius:6px;
+max-height:360px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;margin:4px 0 0}
+.endpoints td{word-break:break-all}.endpoints th{width:26%}
+@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
 
 const SCRIPT = `
-for (const t of document.querySelectorAll("time[datetime]")) {
-  const d = new Date(t.getAttribute("datetime"));
-  if (!isNaN(d)) t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+function localTimes(root) {
+  for (const t of root.querySelectorAll("time[datetime]")) {
+    const d = new Date(t.getAttribute("datetime"));
+    if (!isNaN(d)) t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+  }
 }
+localTimes(document);
+// Same format as the server's duration()
+function duration(s) {
+  if (s < 60) return s.toFixed(1) + " 秒";
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  return m < 60 ? m + " 分 " + String(r).padStart(2, "0") + " 秒" : Math.floor(m / 60) + " 小时 " + (m % 60) + " 分";
+}
+// Live runs card: waiting times tick every second; the card reloads every 5 seconds.
+let skew = 0;
+function syncClock() {
+  const card = document.getElementById("runs");
+  if (card && card.dataset.now) skew = Number(card.dataset.now) - Date.now() / 1000;
+}
+syncClock();
+setInterval(() => {
+  const t = Date.now() / 1000 + skew;
+  for (const el of document.querySelectorAll("[data-since]")) el.textContent = duration(Math.max(0, t - Number(el.dataset.since)));
+}, 1000);
+async function refreshRuns() {
+  const card = document.getElementById("runs");
+  if (!card || document.hidden) return;
+  const live = document.getElementById("runs-live");
+  try {
+    const res = await fetch(card.dataset.src, { credentials: "same-origin", cache: "no-store" });
+    const html = await res.text();
+    if (!res.ok || !html.startsWith('<div class="card" id="runs"')) throw new Error("bad response");
+    const box = document.createElement("div");
+    box.innerHTML = html;
+    const next = box.firstElementChild;
+    localTimes(next);
+    // Keep expanded rows expanded across refreshes.
+    const open = new Set([...card.querySelectorAll("details[open]")].map((d) => d.dataset.id));
+    for (const d of next.querySelectorAll("details[data-id]")) if (open.has(d.dataset.id)) d.open = true;
+    card.replaceWith(next);
+    syncClock();
+    const stamp = document.getElementById("runs-live");
+    if (stamp) stamp.textContent = "每 5 秒自动刷新 · 更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  } catch {
+    if (live) { live.classList.add("stale"); live.textContent = "自动刷新失败，可能需要重新登录"; }
+  }
+}
+setInterval(refreshRuns, 5000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshRuns(); });
 document.addEventListener("submit", (e) => {
   const message = e.target instanceof HTMLElement && e.target.dataset.confirm;
   if (message && !confirm(message)) e.preventDefault();
@@ -127,7 +191,7 @@ function page(title: string, body: string, init: ResponseInit & { headers?: Reco
       "Cache-Control": "no-store",
       "Referrer-Policy": "same-origin",
       "Content-Security-Policy":
-        `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; ` +
+        `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; ` +
         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
       ...(init.headers ?? {}),
     },
@@ -229,8 +293,8 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
   }
 
   if (method === "GET") {
-    if (path !== "/admin") return redirect("/admin");
-    return page("dots-bridge 管理", dashboard(url, ctx, stored));
+    if (path === "/admin/runs") return runsFragment(ctx);
+    return dashboardPage(path, url, ctx, stored) ?? redirect("/admin");
   }
 
   const form = (await readForm(request)) ?? new URLSearchParams();
@@ -255,11 +319,11 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
         }
       } catch (error) {
         const message = error instanceof ConfigError ? error.message : "Invalid URL";
-        return redirect("/admin?err=" + encodeURIComponent(message));
+        return redirect("/admin/config?err=" + encodeURIComponent(message));
       }
       store.setStoredConfig(updates);
       ctx.refresh();
-      return redirect("/admin?ok=" + encodeURIComponent("设置已保存。"));
+      return redirect("/admin/config?ok=" + encodeURIComponent("设置已保存。"));
     }
     case "/admin/generate": {
       const missing = missingKeys(env, stored);
@@ -271,9 +335,9 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
     }
     case "/admin/rotate": {
       const which = form.get("key");
-      if (which !== "API_KEY" && which !== "OWNER_KEY") return redirect("/admin");
+      if (which !== "API_KEY" && which !== "OWNER_KEY") return redirect("/admin/config");
       if (resolve(env, {}, which).source === "secret") {
-        return redirect("/admin?err=" + encodeURIComponent(`${which} 由 Worker Secret 设置，请用 wrangler secret put 修改。`));
+        return redirect("/admin/config?err=" + encodeURIComponent(`${which} 由 Worker Secret 设置，请用 wrangler secret put 修改。`));
       }
       const value = generateValue(which);
       store.setStoredConfig({ [which]: value });
@@ -287,14 +351,14 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
     }
     case "/admin/prune": {
       const days = Number(form.get("days") ?? "30");
-      if (!ctx.bridge || !Number.isFinite(days) || days < 0) return redirect("/admin?err=" + encodeURIComponent("天数无效。"));
+      if (!ctx.bridge || !Number.isFinite(days) || days < 0) return redirect("/admin/maintenance?err=" + encodeURIComponent("天数无效。"));
       const deleted = store.prune(now() - days * 86400);
-      return redirect("/admin?ok=" + encodeURIComponent(`已删除 ${deleted} 条已结束的请求。`));
+      return redirect("/admin/maintenance?ok=" + encodeURIComponent(`已删除 ${deleted} 条已结束的请求。`));
     }
     case "/admin/revoke": {
-      if (!ctx.bridge) return redirect("/admin");
+      if (!ctx.bridge) return redirect("/admin/maintenance");
       ctx.revokeAll(request);
-      return redirect("/admin?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
+      return redirect("/admin/maintenance?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
     }
     case "/admin/unsubscribe": {
       const id = form.get("id") ?? "";
@@ -302,7 +366,7 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
         store.deleteSubscription(id, ctx.bridge.ownerUserId);
         ctx.bridge.notify();
       }
-      return redirect("/admin?ok=" + encodeURIComponent("订阅已删除。"));
+      return redirect("/admin/connect?ok=" + encodeURIComponent("订阅已删除。"));
     }
     default:
       return redirect("/admin");
@@ -419,22 +483,38 @@ function source(r: RecentRun): string {
   return r.text.startsWith("[dots-bridge] New message(s) for you from Towery") ? `Towery · ${label}` : label;
 }
 
-/** The last runs with their status and how long dots took, newest first. */
+/** The task as written, without the instructions, notes and tool list the bridge adds around it. */
+function taskText(text: string): string {
+  return text
+    .split("\n\n---\n[dots-bridge]")[0]
+    .replace(/^\[dots-bridge\] Standing instructions[\s\S]*?\n---\n\n/, "")
+    .split("\n")
+    .filter((line) => !line.startsWith("[dots-bridge]"))
+    .join("\n")
+    .trim();
+}
+
+/**
+ * The last runs with their status and how long dots took, newest first. The card refreshes
+ * itself every few seconds from /admin/runs, and waiting times tick every second.
+ */
 function runsCard(runs: RecentRun[]): string {
   const t = now();
-  let html = `<div class="card"><h2>最近运行</h2>`;
+  const since = (from: number) => `<span data-since="${from}">${esc(duration(t - from))}</span>`;
+  let html =
+    `<div class="card" id="runs" data-src="/admin/runs" data-now="${t}">` +
+    `<div class="card-head"><h2>最近运行</h2><span class="live" id="runs-live">每 5 秒自动刷新</span></div>`;
   if (!runs.length) return html + `<p class="muted">还没有任务。</p></div>`;
 
   const latest = runs[0];
   const state = runState(latest, t);
-  const elapsed = (latest.replied_at ?? t) - latest.created_at;
   const summary =
     state.tone === "ok"
-      ? `最近一次任务正常：${duration(elapsed)}后收到 dots 的回复。`
+      ? `最近一次任务正常：${esc(duration(latest.replied_at! - latest.created_at))}后收到 dots 的回复。`
       : state.tone === "warn"
-        ? `最近一次任务${state.label}，已等待 ${duration(elapsed)}。`
-        : `最近一次任务异常：${state.label}${state.detail ? `（${state.detail}）` : ""}。`;
-  html += `<div class="notice ${state.tone}">${esc(summary)}</div>`;
+        ? `最近一次任务${esc(state.label)}，已等待 ${since(latest.created_at)}。`
+        : `最近一次任务异常：${esc(state.label)}${state.detail ? `（${esc(state.detail)}）` : ""}。`;
+  html += `<div class="notice ${state.tone}">${summary}</div>`;
 
   const done = runs.filter((r) => r.replied_at !== null).map((r) => r.replied_at! - r.created_at);
   const firstProgress = runs.filter((r) => r.first_progress_at !== null).map((r) => r.first_progress_at! - r.created_at);
@@ -449,59 +529,73 @@ function runsCard(runs: RecentRun[]): string {
   html += `<div class="runs"><table><tr><th>时间</th><th>来源</th><th>状态</th><th>耗时</th><th>内容</th></tr>`;
   for (const r of runs) {
     const s = runState(r, t);
-    const took = r.replied_at !== null ? duration(r.replied_at - r.created_at) : s.tone === "warn" ? `已等 ${duration(t - r.created_at)}` : "—";
-    // Show the task itself, without the notes and tool lists the bridge adds around it.
-    const preview = r.text
-      .split("\n\n---\n[dots-bridge]")[0]
-      .split("\n")
-      .filter((line) => !line.startsWith("[dots-bridge]"))
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 80);
+    const took = r.replied_at !== null ? esc(duration(r.replied_at - r.created_at)) : s.tone === "warn" ? `已等 ${since(r.created_at)}` : "—";
+    const task = taskText(r.text);
+    const flat = (value: string) => value.replace(/\s+/g, " ").trim().slice(0, 80);
     html +=
       `<tr><td>${timeTag(r.created_at)}</td><td>${esc(source(r))}</td>` +
       `<td><span class="badge ${s.tone}">${esc(s.label)}</span>${s.detail ? `<div class="muted">${esc(s.detail)}</div>` : ""}</td>` +
-      `<td>${esc(took)}</td><td class="preview">${esc(preview)}</td></tr>`;
+      `<td>${took}</td><td class="preview"><div>${esc(flat(task))}</div>` +
+      (r.reply !== null ? `<div class="reply">↳ ${esc(flat(r.reply))}</div>` : "") +
+      `</td></tr>` +
+      // Full request and reply in a row of their own, so they get the table's whole width.
+      `<tr class="more"><td colspan="5"><details data-id="${esc(r.request_id)}"><summary>展开完整内容</summary>` +
+      `<div class="full-label">请求</div><pre class="full">${esc(task)}</pre>` +
+      (r.reply !== null ? `<div class="full-label">dots 的回复</div><pre class="full">${esc(r.reply)}</pre>` : `<div class="muted">还没有回复。</div>`) +
+      `</details></td></tr>`;
   }
   html += `</table></div>`;
   html += `<p class="muted">耗时 = bridge 收到任务到收到 dots 最终回复的时间，基本就是 dots 自己的处理时间。Towery 的读取和发送两步由 bridge 在本机完成，不计入这里。</p></div>`;
   return html;
 }
 
-function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
-  const { env, settings, bridge, configError } = ctx;
+// ----- dashboard pages -----
+
+type PageId = "overview" | "connect" | "config" | "maintenance";
+
+export const PAGES: { id: PageId; path: string; label: string }[] = [
+  { id: "overview", path: "/admin", label: "概览" },
+  { id: "connect", path: "/admin/connect", label: "连接 dots" },
+  { id: "config", path: "/admin/config", label: "地址与密钥" },
+  { id: "maintenance", path: "/admin/maintenance", label: "维护" },
+];
+
+/** Header with the page menu, plus the ok/err notice a form redirect carried. */
+function layout(active: PageId, url: URL, body: string): string {
   const ok = url.searchParams.get("ok");
   const err = url.searchParams.get("err");
-  const baseInfo = resolve(env, stored, "PUBLIC_BASE_URL");
-  const redirectInfo = resolve(env, stored, "REDIRECT_URI");
-  const apiInfo = resolve(env, stored, "API_KEY");
-  const ownerInfo = resolve(env, stored, "OWNER_KEY");
-  const base = (baseInfo.value || url.origin).replace(/\/+$/, "");
+  const nav = PAGES.map((p) => `<a href="${p.path}"${p.id === active ? ` class="active" aria-current="page"` : ""}>${esc(p.label)}</a>`).join("");
+  return (
+    `<header class="top"><div class="brand">dots-bridge</div><nav>${nav}</nav>` +
+    `<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">退出登录</button></form></header>` +
+    (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
+    (err ? `<div class="notice err">${esc(err)}</div>` : "") +
+    body
+  );
+}
+
+function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
+  const { env, configError } = ctx;
   const missing = missingKeys(env, stored);
-  const clientId = settings?.clientId ?? env.CLIENT_ID ?? "dots-bridge";
-
-  let html = `<header><h1>dots-bridge 管理</h1><form class="inline" method="post" action="/admin/logout"><button class="secondary" type="submit">退出登录</button></form></header>`;
-  if (ok) html += `<div class="notice ok">${esc(ok)}</div>`;
-  if (err) html += `<div class="notice err">${esc(err)}</div>`;
-
-  // Status
   const todo: string[] = [];
-  if (missing.length) todo.push(`缺少密钥：${missing.join("、")}`);
-  if (!redirectInfo.value) todo.push("尚未设置 REDIRECT_URI（OAuth 回调地址），dots 无法完成连接");
-  if (!baseInfo.value) todo.push(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`);
-  html += `<div class="card"><h2>状态</h2>`;
-  if (configError) html += `<div class="notice err">配置错误：${esc(configError)}</div>`;
-  else html += `<div class="notice ok">网桥运行正常。</div>`;
+  if (missing.length) todo.push(`缺少密钥：${missing.join("、")}（到“地址与密钥”页生成）`);
+  if (!resolve(env, stored, "REDIRECT_URI").value) todo.push("尚未设置 REDIRECT_URI（OAuth 回调地址），dots 无法完成连接");
+  if (!resolve(env, stored, "PUBLIC_BASE_URL").value) todo.push(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`);
+  if (ctx.bridge && !ctx.bridge.listSubscriptions().length) todo.push("dots 还没有订阅 app.message.created，任务发不出去（见“连接 dots”页）");
+  let html = `<div class="card"><h2>状态</h2>`;
+  html += configError ? `<div class="notice err">配置错误：${esc(configError)}</div>` : `<div class="notice ok">网桥运行正常。</div>`;
   if (todo.length) html += `<ul>${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
-  if (missing.length) {
-    html += `<form method="post" action="/admin/generate"><button type="submit">生成缺失的密钥</button></form>`;
-  }
-  html += `</div>`;
+  return html + `</div>`;
+}
 
-  if (bridge) html += runsCard(ctx.store.recentRuns(5));
+function overviewPage(url: URL, ctx: AdminContext, stored: StoredConfig): string {
+  return statusCard(url, ctx, stored) + (ctx.bridge ? runsCard(ctx.store.recentRuns(5)) : "");
+}
 
-  // Connection
+function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string {
+  const { env, settings, bridge } = ctx;
+  const base = (resolve(env, stored, "PUBLIC_BASE_URL").value || url.origin).replace(/\/+$/, "");
+  const clientId = settings?.clientId ?? env.CLIENT_ID ?? "dots-bridge";
   const rows: [string, string][] = [
     ["MCP URL", `${base}/mcp`],
     ["OAuth client", "Predefined / manually registered"],
@@ -514,38 +608,13 @@ function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     ["Authorization server base URL", base],
     ["Resource identifier", `${base}/mcp`],
   ];
-  html +=
+  let html =
     `<div class="card"><h2>在 dots 中注册插件</h2>` +
-    `<p class="muted">在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。</p>` +
+    `<p class="muted">在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。注册界面给出的回调 URL 填到“地址与密钥”页的 REDIRECT_URI。</p>` +
     `<table>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join("")}</table></div>`;
 
-  // Settings
-  const field = (name: ManagedName, label: string, info: { value: string; source: "secret" | "admin" | "none" }, placeholder: string, help: string) =>
-    `<label for="${name}">${label} ${sourceBadge(info.source)}</label>` +
-    `<input id="${name}" name="${name}" type="url" value="${esc(info.value)}" placeholder="${esc(placeholder)}"${info.source === "secret" ? " disabled" : ""}>` +
-    `<div class="muted">${help}</div>`;
-  html +=
-    `<div class="card"><h2>地址设置</h2><form method="post" action="/admin/settings">` +
-    field("PUBLIC_BASE_URL", "公网地址 PUBLIC_BASE_URL", baseInfo, url.origin, `不带路径的 HTTPS origin。留空则使用每个请求的来源，例如 <code>${esc(url.origin)}</code>。`) +
-    field("REDIRECT_URI", "OAuth 回调地址 REDIRECT_URI", redirectInfo, "https://chatgpt.com/…", "在 dots 注册插件时界面显示的回调 URL，需完全一致。") +
-    `<div class="actions"><button type="submit">保存</button></div></form></div>`;
+  html += endpointsCard(base, settings);
 
-  // Keys
-  html += `<div class="card"><h2>密钥</h2>`;
-  html += `<label>API_KEY ${sourceBadge(apiInfo.source)}</label><div class="muted">应用调用 /api/* 与 OpenAI 兼容接口 /v1/* 时使用：<code>Authorization: Bearer &lt;API_KEY&gt;</code></div>`;
-  html += apiInfo.value ? secretField("api_key", apiInfo.value) : `<p class="muted">未设置</p>`;
-  html += `<label>OWNER_KEY ${sourceBadge(ownerInfo.source)}</label><div class="muted">登录本页面以及 OAuth 同意页使用。不在此显示。</div>`;
-  html += `<label>STORAGE_KEY ${sourceBadge(resolve(env, stored, "STORAGE_KEY").source)}</label><div class="muted">加密已存储的 Webhook 回调信息。更换会导致已保存的订阅无法解密，因此不提供重新生成。</div>`;
-  html += `<div class="actions">`;
-  if (apiInfo.source === "admin") {
-    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 API_KEY 立即失效，确定？"><input type="hidden" name="key" value="API_KEY"><button class="secondary" type="submit">重新生成 API_KEY</button></form>`;
-  }
-  if (ownerInfo.source === "admin") {
-    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 OWNER_KEY 立即失效，其他已登录会话会退出，确定？"><input type="hidden" name="key" value="OWNER_KEY"><button class="secondary" type="submit">重新生成 OWNER_KEY</button></form>`;
-  }
-  html += `</div><p class="muted">重新生成 API_KEY 后，所有应用都需要换用新密钥；来源为 Worker Secret 的密钥请用 <code>npx wrangler secret put</code> 修改。</p></div>`;
-
-  // Subscriptions
   html += `<div class="card"><h2>订阅</h2>`;
   if (!bridge) html += `<p class="muted">完成配置后显示。</p>`;
   else {
@@ -565,16 +634,113 @@ function dashboard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
     html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${esc(iso8601(now()))}</p>`;
   }
-  html += `</div>`;
+  return html + `</div>`;
+}
 
-  // Maintenance
-  if (bridge) {
-    html +=
-      `<div class="card"><h2>维护</h2>` +
-      `<form method="post" action="/admin/prune"><label for="days">清理已结束且过期超过 N 天的请求（不影响已接收消息和消费者位置）</label>` +
-      `<div class="row"><input id="days" name="days" type="number" min="0" value="30"><button class="secondary" type="submit">清理</button></div></form>` +
-      `<div class="actions"><form class="inline" method="post" action="/admin/revoke" data-confirm="确定撤销全部 OAuth 凭据和订阅？之后需要在 dots 中重新连接。"><button class="danger" type="submit">撤销全部 OAuth 凭据和订阅</button></form></div>` +
-      `</div>`;
+/** Where clients that speak the OpenAI, Anthropic or Gemini API reach dots. */
+function endpointsCard(base: string, settings: Settings | null): string {
+  const ws = base.replace(/^http/, "ws");
+  const model = settings?.connectorModel ?? "dots";
+  const formats: { id: string; name: string; baseUrl: string; detail: string }[] = [
+    {
+      id: "ep_chat",
+      name: "OpenAI Chat Completions",
+      baseUrl: `${base}/v1`,
+      detail: `POST <code>${esc(base)}/v1/chat/completions</code>（支持 <code>stream</code>）· 密钥：<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
+    },
+    {
+      id: "ep_responses",
+      name: "OpenAI Responses",
+      baseUrl: `${base}/v1`,
+      detail: `POST <code>${esc(base)}/v1/responses</code>（HTTP / SSE），或 WebSocket <code>${esc(ws)}/v1/responses</code> · 密钥：<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
+    },
+    {
+      id: "ep_anthropic",
+      name: "Anthropic Messages",
+      baseUrl: base,
+      detail: `POST <code>${esc(base)}/v1/messages</code>、<code>/v1/messages/count_tokens</code>（SDK 自动拼接路径）· 密钥：<code>x-api-key: &lt;API_KEY&gt;</code>`,
+    },
+    {
+      id: "ep_gemini",
+      name: "Gemini API",
+      baseUrl: base,
+      detail: `POST <code>${esc(base)}/v1beta/models/&lt;模型&gt;:generateContent</code>、<code>:streamGenerateContent</code> · 密钥：<code>x-goog-api-key</code> 或 <code>?key=</code>`,
+    },
+  ];
+  let html = `<div class="card"><h2>模型 API 兼容接口</h2>`;
+  if (settings && !settings.connectorEnabled) html += `<div class="notice warn">已关闭（<code>CONNECTOR_ENABLED=false</code>），以下地址目前返回 404。</div>`;
+  html +=
+    `<p class="muted">在支持自定义接口的客户端或 agent（dsh、Codex、Claude Code 等）里选择对应的 API 格式，填入 Base URL；` +
+    `API key 用“地址与密钥”页的 <code>API_KEY</code>。模型名可以随便填（默认 <code>${esc(model)}</code>），请求都会交给 dots。</p>`;
+  for (const f of formats) html += `<label>${esc(f.name)}</label>${copyField(f.id, f.baseUrl)}<div class="muted">${f.detail}</div>`;
+  html += `<p class="muted">模型列表：<code>GET ${esc(base)}/v1/models</code>（OpenAI / Anthropic）、<code>GET ${esc(base)}/v1beta/models</code>（Gemini）。dots 回复较慢，客户端的请求超时请设为 ${esc(String(settings?.connectorReplyTimeout ?? 600))} 秒以上。</p>`;
+  return html + `</div>`;
+}
+
+function configPage(url: URL, ctx: AdminContext, stored: StoredConfig): string {
+  const { env } = ctx;
+  const baseInfo = resolve(env, stored, "PUBLIC_BASE_URL");
+  const redirectInfo = resolve(env, stored, "REDIRECT_URI");
+  const apiInfo = resolve(env, stored, "API_KEY");
+  const ownerInfo = resolve(env, stored, "OWNER_KEY");
+  const missing = missingKeys(env, stored);
+  const field = (name: ManagedName, label: string, info: { value: string; source: "secret" | "admin" | "none" }, placeholder: string, help: string) =>
+    `<label for="${name}">${label} ${sourceBadge(info.source)}</label>` +
+    `<input id="${name}" name="${name}" type="url" value="${esc(info.value)}" placeholder="${esc(placeholder)}"${info.source === "secret" ? " disabled" : ""}>` +
+    `<div class="muted">${help}</div>`;
+  let html =
+    `<div class="card"><h2>地址设置</h2><form method="post" action="/admin/settings">` +
+    field("PUBLIC_BASE_URL", "公网地址 PUBLIC_BASE_URL", baseInfo, url.origin, `不带路径的 HTTPS origin。留空则使用每个请求的来源，例如 <code>${esc(url.origin)}</code>。`) +
+    field("REDIRECT_URI", "OAuth 回调地址 REDIRECT_URI", redirectInfo, "https://chatgpt.com/…", "在 dots 注册插件时界面显示的回调 URL，需完全一致。") +
+    `<div class="actions"><button type="submit">保存</button></div></form></div>`;
+
+  html += `<div class="card"><h2>密钥</h2>`;
+  if (missing.length) {
+    html += `<div class="notice warn">缺少密钥：${esc(missing.join("、"))}</div><form method="post" action="/admin/generate"><button type="submit">生成缺失的密钥</button></form>`;
   }
+  html += `<label>API_KEY ${sourceBadge(apiInfo.source)}</label><div class="muted">应用调用 /api/* 与模型接口 /v1/* 时使用：<code>Authorization: Bearer &lt;API_KEY&gt;</code></div>`;
+  html += apiInfo.value ? secretField("api_key", apiInfo.value) : `<p class="muted">未设置</p>`;
+  html += `<label>OWNER_KEY ${sourceBadge(ownerInfo.source)}</label><div class="muted">登录本页面以及 OAuth 同意页使用。不在此显示。</div>`;
+  html += `<label>STORAGE_KEY ${sourceBadge(resolve(env, stored, "STORAGE_KEY").source)}</label><div class="muted">加密已存储的 Webhook 回调信息。更换会导致已保存的订阅无法解密，因此不提供重新生成。</div>`;
+  html += `<div class="actions">`;
+  if (apiInfo.source === "admin") {
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 API_KEY 立即失效，确定？"><input type="hidden" name="key" value="API_KEY"><button class="secondary" type="submit">重新生成 API_KEY</button></form>`;
+  }
+  if (ownerInfo.source === "admin") {
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 OWNER_KEY 立即失效，其他已登录会话会退出，确定？"><input type="hidden" name="key" value="OWNER_KEY"><button class="secondary" type="submit">重新生成 OWNER_KEY</button></form>`;
+  }
+  html += `</div><p class="muted">重新生成 API_KEY 后，所有应用都需要换用新密钥；来源为 Worker Secret 的密钥请用 <code>npx wrangler secret put</code> 修改。</p></div>`;
   return html;
+}
+
+function maintenancePage(ctx: AdminContext): string {
+  if (!ctx.bridge) return `<div class="card"><h2>维护</h2><p class="muted">完成配置后可用。</p></div>`;
+  return (
+    `<div class="card"><h2>清理旧请求</h2>` +
+    `<form method="post" action="/admin/prune"><label for="days">清理已结束且过期超过 N 天的请求（不影响已接收消息和消费者位置）</label>` +
+    `<div class="row"><input id="days" name="days" type="number" min="0" value="30"><button class="secondary" type="submit">清理</button></div></form></div>` +
+    `<div class="card"><h2>撤销连接</h2><p class="muted">撤销后 dots 需要重新连接插件并重新订阅。</p>` +
+    `<form class="inline" method="post" action="/admin/revoke" data-confirm="确定撤销全部 OAuth 凭据和订阅？之后需要在 dots 中重新连接。"><button class="danger" type="submit">撤销全部 OAuth 凭据和订阅</button></form></div>`
+  );
+}
+
+/** GET pages of the signed-in dashboard; null for an unknown path. */
+function dashboardPage(path: string, url: URL, ctx: AdminContext, stored: StoredConfig): Response | null {
+  const entry = PAGES.find((p) => p.path === path);
+  if (!entry) return null;
+  const body =
+    entry.id === "overview"
+      ? overviewPage(url, ctx, stored)
+      : entry.id === "connect"
+        ? connectPage(url, ctx, stored)
+        : entry.id === "config"
+          ? configPage(url, ctx, stored)
+          : maintenancePage(ctx);
+  return page(`${entry.label} · dots-bridge`, layout(entry.id, url, body));
+}
+
+/** The runs card alone, for the overview page's live refresh. */
+function runsFragment(ctx: AdminContext): Response {
+  const html = ctx.bridge ? runsCard(ctx.store.recentRuns(5)) : "";
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 }

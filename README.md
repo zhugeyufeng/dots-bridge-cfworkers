@@ -77,12 +77,14 @@ npx wrangler deploy
 
 1. 首次访问显示“初始化”页面，点击 **生成密钥并完成初始化**。Worker 会随机生成 `OWNER_KEY`、`API_KEY`、`STORAGE_KEY` 并保存在 Durable Object 中。
 2. 页面会显示一次 `OWNER_KEY` 和 `API_KEY`，请保存好。`OWNER_KEY` 是登录管理页面和 OAuth 同意页的密码；`API_KEY` 之后也能在管理页面查看。
-3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面可以：
-   - 查看**最近运行**：判断最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），列出最近 5 次任务的来源、状态、耗时和内容摘要，并统计平均耗时、最长耗时和平均首次进度时间；
-   - 查看填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；
-   - 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`，保存后立即生效，无需重新部署；
-   - 查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY`；
-   - 查看和删除订阅、清理旧请求、撤销全部 OAuth 凭据。
+3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面顶部的菜单分为四页：
+
+   | 页面 | 地址 | 内容 |
+   | --- | --- | --- |
+   | 概览 | `/admin` | 网桥状态和待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
+   | 连接 dots | `/admin/connect` | 填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；查看和删除订阅，OAuth 授权数 |
+   | 地址与密钥 | `/admin/config` | 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`（保存后立即生效，无需重新部署）；查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY` |
+   | 维护 | `/admin/maintenance` | 清理旧请求，撤销全部 OAuth 凭据和订阅 |
 
 > [!WARNING]
 > 第一个完成初始化的人会成为这个网桥的所有者，所以部署后请马上完成这一步。初始化只能进行一次。
