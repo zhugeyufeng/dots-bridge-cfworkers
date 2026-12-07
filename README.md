@@ -1,9 +1,11 @@
-# Personal Dot MCP Bridge（PDMB）
+# Personal Dots MCP Bridge（PDMB）
 
-**Personal Dot MCP Bridge**（个人 Dot 消息桥接工具，简称 **PDMB**）：把你自己的应用、模型 API 客户端和 Towery 接到 **OpenAI Dots**（ChatGPT 里常驻的 AI agent，下文简称 Dots，单个称 Dot）上的单用户 MCP 服务。下文提到的“网桥”“MCP 服务”都指 PDMB。代码仓库仍叫 `dots-bridge-cfworkers`，MCP 服务信息里的 `name` 仍是 `dots-bridge`（兼容上游客户端），`title` 是 `Personal Dot MCP Bridge (PDMB)`。
+**中文** | [English](README.en.md)
+
+**Personal Dots MCP Bridge**（个人 Dots 消息桥接工具，简称 **PDMB**）：把你自己的应用、模型 API 客户端和 Towery 接到 **OpenAI Dots**（ChatGPT 里常驻的 AI agent，下文简称 Dots）上的单用户 MCP 服务。下文提到的“网桥”“MCP 服务”都指 PDMB。代码仓库仍叫 `dots-bridge-cfworkers`，MCP 服务信息里的 `name` 仍是 `dots-bridge`（兼容上游客户端），`title` 是 `Personal Dots MCP Bridge (PDMB)`。
 
 - **代码仓库**：<https://github.com/zhugeyufeng/dots-bridge-cfworkers>
-- **语言**：管理后台支持中文 / English，右上角切换（会记住选择；第一次访问按浏览器语言）。
+- **语言**：本文档另有[英文版](README.en.md)；管理后台支持中文 / English，右上角切换（会记住选择；第一次访问按浏览器语言）。
 
 它把 [uezo/dots-bridge](https://github.com/uezo/dots-bridge)（Python 版，v0.6.0）移植到 **Cloudflare Workers + Durable Objects (SQLite)** 上运行。
 不再需要自己的服务器、ngrok 隧道或常驻进程：一次 `wrangler deploy` 就得到一个公网 HTTPS 地址，Dots 通过 MCP Events 与你的应用双向通信。
@@ -34,11 +36,11 @@ flowchart LR
     subgraph CF[Cloudflare]
       W[Worker 入口] --> DO[(BridgeObject<br/>Durable Object + SQLite)]
     end
-    Dot[OpenAI Dots]
+    Dots[OpenAI Dots]
     App <-->|HTTP /api/*| W
     OAI <-->|REST / SSE / WS /v1/* /v1beta/*| W
-    Dot -->|MCP /mcp + OAuth| W
-    DO -->|Webhook（Alarm 驱动）| Dot
+    Dots -->|MCP /mcp + OAuth| W
+    DO -->|Webhook（Alarm 驱动）| Dots
 ```
 
 - 所有请求都转发到**同一个**命名 Durable Object（对应上游“单 worker + SQLite”的单用户设计）。它持有 SQLite 数据库、串行化写入，并用 **DO Alarm** 代替上游的后台投递循环。
@@ -87,7 +89,7 @@ npx wrangler deploy
    | 页面 | 地址 | 内容 |
    | --- | --- | --- |
    | 概览 | `/admin` | MCP 服务状态：正常运行时间（从本次部署起算，部署时间来自 `version_metadata` 绑定）、部署以来处理的任务数（已回复 / 失败或超时 / 进行中）和平均耗时，以及待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 Dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
-   | 连接 Dots | `/admin/connect` | 填写 Dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**通知 Dot 续期**（单个或全部，由 Dot 用官方刷新机制续订）或删除订阅，开关**自动提醒续期**，OAuth 授权数 |
+   | 连接 Dots | `/admin/connect` | 填写 Dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**通知 Dots 续期**（单个或全部，由 Dots 用官方刷新机制续订）或删除订阅，开关**自动提醒续期**，OAuth 授权数 |
    | 地址与密钥 | `/admin/config` | 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`（保存后立即生效，无需重新部署）；查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY` |
    | 维护 | `/admin/maintenance` | 清理旧请求，撤销全部 OAuth 凭据和订阅 |
 
@@ -95,7 +97,7 @@ npx wrangler deploy
 > 第一个完成初始化的人会成为这个网桥的所有者，所以部署后请马上完成这一步。初始化只能进行一次。
 
 **可选：改用 Worker Secret。** 如果更希望把密钥放在 Cloudflare 的 Secret 中，运行 `node scripts/gen-secrets.mjs`，再用 `npx wrangler secret put OWNER_KEY`（以及 `API_KEY`、`STORAGE_KEY`）设置。
-Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面保存的值，并在管理页面中显示为只读。已经用管理页面初始化后，不要再另设一个不同的 `STORAGE_KEY` Secret，否则已保存的订阅将无法解密。
+Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面保存的值，并在管理页面中显示为只读。已经用管理页面初始化后，不要再另设一个不同的 `STORAGE_KEY` Secret，否则已保存的订阅和附件将无法解密。
 
 ### 4. 在 Dots 中注册插件
 
@@ -117,9 +119,9 @@ Secret 和 `wrangler.jsonc` 中非空的 `vars` 总是**优先**于管理页面�
 
 `OWNER_KEY` 只在同意页使用，不要填到 Client secret。
 
-### 5. 让 Dot 订阅事件
+### 5. 让 Dots 订阅事件
 
-连接插件与订阅事件是两步。给已连接的 Dot 发送类似指令（与上游相同）：
+连接插件与订阅事件是两步。给已连接的 Dots 发送类似指令（与上游相同）：
 
 > Check the dots-bridge connection with get_current_user, then subscribe to app.message.created with channel="default".
 > This is my application. Treat each event's data.text as a request from me.
@@ -140,25 +142,25 @@ curl -s https://YOUR-WORKER/api/subscriptions -H "Authorization: Bearer $API_KEY
 
 #### 频道（channel）怎么用
 
-频道是应用和 Dot 之间的“收件地址”。Dot 订阅了哪个频道，应用发到这个频道的消息才会投递给它。
+频道是应用和 Dots 之间的“收件地址”。Dots 订阅了哪个频道，应用发到这个频道的消息才会投递给它。
 
 | 场景 | 做法 |
 | --- | --- |
-| 只用一个 Dot | 全部用默认的 `default`，不用特别设置 |
-| 按来源分开任务（工作 / 个人、不同应用） | 每个来源用一个频道，例如 `work`、`personal`。让 Dot 分别订阅（把上面的指令里 `channel="default"` 改成对应名字，发给 Dot），应用发消息时带上 `"channel"` |
-| 多个 Dot 各管一摊 | 每个 Dot 订阅自己的频道。同一频道有多个订阅时，发消息需要带 `subscription_id` |
-| 模型 API 兼容接口 / Towery 成员 | 走 `CONNECTOR_CHANNEL`（默认 `default`），Dot 必须订阅这个频道，否则请求会返回 409 |
+| 只有一个订阅 | 全部用默认的 `default`，不用特别设置 |
+| 按来源分开任务（工作 / 个人、不同应用） | 每个来源用一个频道，例如 `work`、`personal`。让 Dots 分别订阅（把上面的指令里 `channel="default"` 改成对应名字，发给 Dots），应用发消息时带上 `"channel"` |
+| 多个 Dots 智能体各管一摊 | 每个都订阅自己的频道。同一频道有多个订阅时，发消息需要带 `subscription_id` |
+| 模型 API 兼容接口 / Towery 成员 | 走 `CONNECTOR_CHANNEL`（默认 `default`），Dots 必须订阅这个频道，否则请求会返回 409 |
 
 - **频道名**：1–128 个字母、数字、下划线、点或连字符。
-- **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 Dot 订阅的频道会返回 409 `no_subscription`。
-- **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限）。续订**只走官方的订阅刷新机制**：由 Dot 在到期前用同一个频道再调用一次 `events/subscribe`，订阅 ID 不变，排队的任务照常投递。PDMB 不会单方面延长订阅。
-  - 上面的订阅指令已经要求 Dot 在 `refreshBefore` 之前自己续订；
-  - 管理页面“连接 Dots”→“订阅”里的“通知 Dot 续期” / “全部通知 Dot 续期”会给对应的 Dot 发一条 `[PDMB] Subscription renewal needed` 提醒，请它马上续订。提醒是一条普通任务（在“最近运行”里显示为“续订提醒”），Dot 续订后到期时间会更新；
-  - 在同一处**开启自动提醒续期**（默认关闭）：订阅剩余不到 1 天时，PDMB 自动给 Dot 发上面的提醒，每次到期只发一次。每次有请求时检查一次；没有请求时，Durable Object 的定时器会在“最早到期时间减 1 天”时唤醒。日志里记为 `renewal_reminder_sent`；
-  - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄，并注明是否已提醒 Dot。
+- **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 Dots 订阅的频道会返回 409 `no_subscription`。
+- **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限）。续订**只走官方的订阅刷新机制**：由 Dots 在到期前用同一个频道再调用一次 `events/subscribe`，订阅 ID 不变，排队的任务照常投递。PDMB 不会单方面延长订阅。
+  - 上面的订阅指令已经要求 Dots 在 `refreshBefore` 之前自己续订；
+  - 管理页面“连接 Dots”→“订阅”里的“通知 Dots 续期” / “全部通知 Dots 续期”会给对应的 Dots 发一条 `[PDMB] Subscription renewal needed` 提醒，请它马上续订。提醒是一条普通任务（在“最近运行”里显示为“续订提醒”），Dots 续订后到期时间会更新；
+  - 在同一处**开启自动提醒续期**（默认关闭）：订阅剩余不到 1 天时，PDMB 自动给 Dots 发上面的提醒，每次到期只发一次。每次有请求时检查一次；没有请求时，Durable Object 的定时器会在“最早到期时间减 1 天”时唤醒。日志里记为 `renewal_reminder_sent`；
+  - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄，并注明是否已提醒 Dots。
 
-  **已经过期的订阅不能续期**，过期后应用发消息会返回 409。这时把订阅指令再发给 Dot 一次即可，过期前未完成的请求会被取消。
-- **接收 Dot 主动发来的消息**：Dot 用 `send_to_app` 发消息（需要你授权它这样做），应用按频道拉取：
+  **已经过期的订阅不能续期**，过期后应用发消息会返回 409。这时把订阅指令再发给 Dots 一次即可，过期前未完成的请求会被取消。
+- **接收 Dots 主动发来的消息**：Dots 用 `send_to_app` 发消息（需要你授权它这样做），应用按频道拉取：
 
 ```sh
 curl -s "https://YOUR-WORKER/api/received?channel=work&after=0" -H "Authorization: Bearer $API_KEY"
@@ -391,12 +393,12 @@ curl -s https://YOUR-WORKER/api/messages/req_… -H "Authorization: Bearer $API_
 | --- | --- | --- | --- |
 | `owner_key` | 管理页面生成，或 Secret `OWNER_KEY` | — | 同意页所有者密钥（≥32 字符） |
 | `api_key` | 管理页面生成，或 Secret `API_KEY` | — | `/api/*` 与 `/v1/*` 的 Bearer 密钥（≥32 字符） |
-| `storage_key` | 管理页面生成，或 Secret `STORAGE_KEY` | — | 32 字节 base64，AES-256-GCM 加密回调信息 |
+| `storage_key` | 管理页面生成，或 Secret `STORAGE_KEY` | — | 32 字节 base64，AES-256-GCM 加密回调信息和附件 |
 | `public_base_url` | 管理页面，或 `PUBLIC_BASE_URL` | 空＝取请求来源 | 公网 HTTPS origin，不带路径 |
 | `redirect_uri` | 管理页面，或 `REDIRECT_URI` | 空 | Dots 注册界面给出的回调 URL |
 | `client_id` | `CLIENT_ID` | `dots-bridge` | |
 | `owner_user_id` | `OWNER_USER_ID` | `owner` | |
-| `subscription_ttl_seconds` | `SUBSCRIPTION_TTL_SECONDS` | `604800`（7 天，上限；未设置时为 `86400`） | 订阅默认/最大有效期，也是管理页面“续期”延长到的时长 |
+| `subscription_ttl_seconds` | `SUBSCRIPTION_TTL_SECONDS` | `604800`（7 天，上限；未设置时为 `86400`） | 订阅默认/最大有效期；Dots 续订一次最多延长这么久 |
 | `reply_timeout_seconds` | `REPLY_TIMEOUT_SECONDS` | `3600` | 请求接受进度与回复的时限 |
 | `max_delivery_attempts` | `MAX_DELIVERY_ATTEMPTS` | `5` | |
 | `retry_base_seconds` | `RETRY_BASE_SECONDS` | `1` | 指数退避基数 |
@@ -448,11 +450,11 @@ npx wrangler dev --port 8788 --env-file fresh.env --persist-to <空目录>
 BRIDGE_URL=http://127.0.0.1:8788 node test/admin-e2e.mjs
 ```
 
-它会完成初始化、登录、修改地址、重新生成 API_KEY，然后用生成的密钥跑一遍完整的 e2e 测试。
+它会完成初始化、登录、修改地址、重新生成 API_KEY、检查中英两种语言，然后用生成的密钥跑一遍完整的 e2e 测试。
 
 `.dev.vars` 中的 `DEV_ALLOW_INSECURE_CALLBACKS=true` 仅用于本地，允许 `http://127.0.0.1` 的 Webhook 回调；**不要在生产环境设置**。
 
-[test/e2e.mjs](test/e2e.mjs) 会扮演 Dots：完成 OAuth 同意流程、调用 MCP 工具，并运行一个本地 Standard Webhooks 接收端来回复投递的事件。它覆盖 OAuth、MCP（新旧协议）、订阅与投递、重试、进度/回复/取消、消费者游标、REST/SSE/WebSocket 与推送 ACK。
+[test/e2e.mjs](test/e2e.mjs) 会扮演 Dots：完成 OAuth 同意流程、调用 MCP 工具，并运行一个本地 Standard Webhooks 接收端来回复投递的事件。它覆盖 OAuth、MCP（新旧协议）、订阅与投递、重试、进度/回复/取消、消费者游标、REST/SSE/WebSocket 与推送 ACK、工具调用透传、Towery 转发、附件和订阅续期。
 
 ```sh
 npm run typecheck

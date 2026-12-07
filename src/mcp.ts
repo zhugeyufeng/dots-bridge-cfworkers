@@ -12,7 +12,7 @@ import type { AccessToken } from "./oauth";
 import { BridgeError, isObject, json } from "./util";
 
 /** `name` stays "dots-bridge" for compatibility with upstream clients; `title` is the product name. */
-export const SERVER_INFO = { name: "dots-bridge", title: "Personal Dot MCP Bridge (PDMB)", version: "0.6.0" };
+export const SERVER_INFO = { name: "dots-bridge", title: "Personal Dots MCP Bridge (PDMB)", version: "0.6.0" };
 const MODERN_VERSIONS = ["2026-07-28"];
 const HANDSHAKE_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const PV_KEY = "io.modelcontextprotocol/protocolVersion";
@@ -37,7 +37,7 @@ const HTTP_STATUS: Record<number, number> = {
 };
 
 export const INSTRUCTIONS =
-  "This bridge (Personal Dot MCP Bridge, PDMB) connects its owner's application to this dot. Subscribe to " +
+  "This bridge (Personal Dots MCP Bridge, PDMB) connects its owner's application to this dot. Subscribe to " +
   "app.message.created only when the owner asks. Each event contains a " +
   "request_id and application text. When the owner has requested replies " +
   "through this bridge, call reply_to_app with that request_id and your " +

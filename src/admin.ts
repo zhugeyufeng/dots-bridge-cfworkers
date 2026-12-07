@@ -319,7 +319,7 @@ function tools(url: URL): string {
 /** Product line and repository link at the bottom of the sign-in and setup pages. */
 function foot(): string {
   return (
-    `<footer class="foot muted">Personal Dot MCP Bridge（${L("个人 Dot 消息桥接工具", "PDMB")}）· ` +
+    `<footer class="foot muted">Personal Dots MCP Bridge（${L("个人 Dots 消息桥接工具", "PDMB")}）· ` +
     `<a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${esc(REPO_URL.replace(/^https:\/\//, ""))}</a></footer>`
   );
 }
@@ -492,8 +492,8 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
         "/admin/connect?ok=" +
           encodeURIComponent(
             on
-              ? L("已开启自动提醒续期：订阅快到期时会通知 Dot 自己续订。", "Automatic renewal reminders are on: the Dot is told to renew when a subscription is about to expire.")
-              : L("已关闭自动提醒续期，订阅到期前请让 Dot 续订。", "Automatic renewal reminders are off; have the Dot renew before its subscription expires."),
+              ? L("已开启自动提醒续期：订阅快到期时会通知 Dots 自己续订。", "Automatic renewal reminders are on: Dots is told to renew when a subscription is about to expire.")
+              : L("已关闭自动提醒续期，订阅到期前请让 Dots 续订。", "Automatic renewal reminders are off; have Dots renew before its subscription expires."),
           ),
       );
     }
@@ -516,7 +516,7 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
       if (!subs.length) {
         return redirect(
           "/admin/connect?err=" +
-            encodeURIComponent(L("没有有效订阅：已过期的订阅需要让 Dot 重新订阅。", "No active subscription: an expired one must be re-created by the Dot.")),
+            encodeURIComponent(L("没有有效订阅：已过期的订阅需要让 Dots 重新订阅。", "No active subscription: an expired one must be re-created by Dots.")),
         );
       }
       return redirect(
@@ -526,8 +526,8 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
             : "ok=" +
               encodeURIComponent(
                 L(
-                  `已通知 Dot 续订 ${sent} 个订阅。Dot 用 events/subscribe 续订后，这里的到期时间会更新。`,
-                  `Asked the Dot to renew ${sent} subscription(s). The expiry here updates once it renews with events/subscribe.`,
+                  `已通知 Dots 续订 ${sent} 个订阅。Dots 用 events/subscribe 续订后，这里的到期时间会更新。`,
+                  `Asked Dots to renew ${sent} subscription(s). The expiry here updates once Dots renews with events/subscribe.`,
                 ),
               )),
       );
@@ -566,7 +566,7 @@ async function setup(request: Request, ctx: AdminContext): Promise<Response> {
 
 function setupPage(url: URL, missing: string[]): string {
   return (
-    `<header><div><h1>${L("初始化 PDMB", "Set up PDMB")}</h1><div class="muted">Personal Dot MCP Bridge · ${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
+    `<header><div><h1>${L("初始化 PDMB", "Set up PDMB")}</h1><div class="muted">Personal Dots MCP Bridge · ${L("个人 Dots 消息桥接工具", "personal Dots message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
     `<div class="card"><h2>${L("生成密钥", "Generate keys")}</h2>` +
     `<p>${L("尚未配置所需的密钥：", "These keys are not set yet: ")}${missing.map((k) => `<code>${esc(k)}</code>`).join(L("、", ", "))}${L(
       "。点击下方按钮会随机生成并保存在本 Worker 的 Durable Object 中。",
@@ -588,7 +588,7 @@ function setupPage(url: URL, missing: string[]): string {
 
 function loginPage(url: URL, error?: string): string {
   return (
-    `<header><div><h1>${L("PDMB 管理", "PDMB admin")}</h1><div class="muted">Personal Dot MCP Bridge · ${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
+    `<header><div><h1>${L("PDMB 管理", "PDMB admin")}</h1><div class="muted">Personal Dots MCP Bridge · ${L("个人 Dots 消息桥接工具", "personal Dots message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
     (error ? `<div class="notice err">${esc(error)}</div>` : "") +
     `<div class="card"><h2>${L("登录", "Sign in")}</h2><form method="post" action="/admin/login">` +
     `<label for="owner_key">${L("所有者密钥（OWNER_KEY）", "Owner key (OWNER_KEY)")}</label>` +
@@ -660,7 +660,7 @@ function runState(r: RecentRun, t: number): RunState {
   if (r.delivery_status === "cancelled") {
     return { label: L("未投递", "Not delivered"), tone: "err", detail: r.error === "subscription_inactive" ? L("没有有效订阅", "no active subscription") : (r.error ?? "") };
   }
-  if (r.expires_at <= t) return { label: L("超时未回复", "No reply in time"), tone: "err", detail: L("Dot 在回复期限内没有回复", "the Dot did not reply within the reply window") };
+  if (r.expires_at <= t) return { label: L("超时未回复", "No reply in time"), tone: "err", detail: L("Dots 在回复期限内没有回复", "Dots did not reply within the reply window") };
   if (r.delivery_status === "queued" || r.delivery_status === "delivering") {
     return {
       label: r.attempts > 0 ? L("重试投递中", "Retrying delivery") : L("等待投递", "Waiting for delivery"),
@@ -668,7 +668,7 @@ function runState(r: RecentRun, t: number): RunState {
       detail: r.error ? L(`上次：${r.error}`, `last: ${r.error}`) : "",
     };
   }
-  return { label: r.first_progress_at ? L("处理中", "In progress") : L("等待 Dot 回复", "Waiting for the Dot"), tone: "warn", detail: "" };
+  return { label: r.first_progress_at ? L("处理中", "In progress") : L("等待 Dots 回复", "Waiting for Dots"), tone: "warn", detail: "" };
 }
 
 function source(r: RecentRun): string {
@@ -704,7 +704,7 @@ function taskText(text: string): string {
 }
 
 /**
- * The last runs with their status and how long the Dot took, newest first. The card
+ * The last runs with their status and how long Dots took, newest first. The card
  * refreshes itself every few seconds from /admin/runs, and waiting times tick every second.
  */
 function runsCard(runs: RecentRun[]): string {
@@ -719,7 +719,7 @@ function runsCard(runs: RecentRun[]): string {
   const state = runState(latest, t);
   const summary =
     state.tone === "ok"
-      ? L(`最近一次任务正常：${esc(duration(latest.replied_at! - latest.created_at))}后收到 Dot 的回复。`, `The latest task is fine: the Dot replied after ${esc(duration(latest.replied_at! - latest.created_at))}.`)
+      ? L(`最近一次任务正常：${esc(duration(latest.replied_at! - latest.created_at))}后收到 Dots 的回复。`, `The latest task is fine: Dots replied after ${esc(duration(latest.replied_at! - latest.created_at))}.`)
       : state.tone === "warn"
         ? L(`最近一次任务${esc(state.label)}，已等待 ${since(latest.created_at)}。`, `The latest task: ${esc(state.label)}, waiting for ${since(latest.created_at)}.`)
         : L(
@@ -756,14 +756,14 @@ function runsCard(runs: RecentRun[]): string {
       `<tr class="more"><td colspan="5"><details data-id="${esc(r.request_id)}"><summary>${L("展开完整内容", "Show full content")}</summary>` +
       `<div class="full-label">${L("请求", "Request")}</div><pre class="full">${esc(task)}</pre>` +
       (r.reply !== null
-        ? `<div class="full-label">${L("Dot 的回复", "The Dot's reply")}</div><pre class="full">${esc(r.reply)}</pre>`
+        ? `<div class="full-label">${L("Dots 的回复", "Dots' reply")}</div><pre class="full">${esc(r.reply)}</pre>`
         : `<div class="muted">${L("还没有回复。", "No reply yet.")}</div>`) +
       `</details></td></tr>`;
   }
   html += `</table></div>`;
   html += `<p class="muted">${L(
-    "耗时 = MCP 服务收到任务到收到 Dot 最终回复的时间，基本就是 Dot 自己的处理时间。Towery 的读取和发送两步由 MCP 服务通过本机 agent 完成，不计入这里。",
-    "Took = from the MCP service receiving a task to the Dot's final reply, which is mostly the Dot's own work. Towery's read and send steps run through the local agent and are not counted here.",
+    "耗时 = MCP 服务收到任务到收到 Dots 最终回复的时间，基本就是 Dots 自己的处理时间。Towery 的读取和发送两步由 MCP 服务通过本机 agent 完成，不计入这里。",
+    "Took = from the MCP service receiving a task to Dots' final reply, which is mostly Dots' own work. Towery's read and send steps run through the local agent and are not counted here.",
   )}</p></div>`;
   return html;
 }
@@ -785,7 +785,7 @@ function layout(active: PageId, url: URL, body: string): string {
   const err = url.searchParams.get("err");
   const nav = PAGES.map((p) => `<a href="${p.path}"${p.id === active ? ` class="active" aria-current="page"` : ""}>${esc(p.label())}</a>`).join("");
   return (
-    `<header class="top"><div class="brand" title="Personal Dot MCP Bridge（${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}）">PDMB</div><nav>${nav}</nav>` +
+    `<header class="top"><div class="brand" title="Personal Dots MCP Bridge（${L("个人 Dots 消息桥接工具", "personal Dots message bridge")}）">PDMB</div><nav>${nav}</nav>` +
     `<div class="tools">${tools(url)}<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">${L("退出登录", "Sign out")}</button></form></div></header>` +
     (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
     (err ? `<div class="notice err">${esc(err)}</div>` : "") +
@@ -826,7 +826,7 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     const subs = ctx.store.subscriptions(ctx.bridge.ownerUserId);
     const ttl = ctx.settings?.subscriptionTtlSeconds ?? 86400;
     if (!subs.length) {
-      todo.push(L("Dot 还没有订阅 app.message.created，任务发不出去（见“连接 Dots”页）", "No Dot subscribes to app.message.created yet, so tasks cannot be sent (see Connect Dots)"));
+      todo.push(L("Dots 还没有订阅 app.message.created，任务发不出去（见“连接 Dots”页）", "Dots has not subscribed to app.message.created yet, so tasks cannot be sent (see Connect Dots)"));
     }
     for (const s of subs) {
       if (!expiringSoon(s.expires_at - now(), ttl)) continue;
@@ -834,8 +834,8 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
       const reminded = ctx.bridge.remindedFor(s);
       todo.push(
         L(
-          `频道 ${s.channel} 的订阅将在 ${left}后到期${reminded ? "，已通知 Dot 续订，等它完成" : "，到“连接 Dots”页通知 Dot 续订"}`,
-          `The subscription for channel ${s.channel} expires in ${left}${reminded ? "; the Dot has been asked to renew" : "; ask the Dot to renew on Connect Dots"}`,
+          `频道 ${s.channel} 的订阅将在 ${left}后到期${reminded ? "，已通知 Dots 续订，等它完成" : "，到“连接 Dots”页通知 Dots 续订"}`,
+          `The subscription for channel ${s.channel} expires in ${left}${reminded ? "; Dots has been asked to renew" : "; ask Dots to renew on Connect Dots"}`,
         ),
       );
     }
@@ -911,15 +911,15 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
     html +=
       `<div class="autorenew"><div><b>${L("自动提醒续期：", "Automatic renewal reminders: ")}</b><span class="badge ${auto ? "ok" : ""}">${auto ? L("已开启", "On") : L("已关闭", "Off")}</span>` +
       `<div class="muted">${L(
-        `开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 Dot 发一条续订提醒（每次到期只发一次），由 Dot 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。`,
-        `When on, the MCP service sends the Dot a renewal reminder once a subscription has less than ${esc(remaining(renewWindow(ttl)))} left (once per expiry), and the Dot renews it itself through the official <code>events/subscribe</code> refresh. The MCP service never extends a subscription on its own.`,
+        `开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 Dots 发一条续订提醒（每次到期只发一次），由 Dots 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。`,
+        `When on, the MCP service sends Dots a renewal reminder once a subscription has less than ${esc(remaining(renewWindow(ttl)))} left (once per expiry), and Dots renews it itself through the official <code>events/subscribe</code> refresh. The MCP service never extends a subscription on its own.`,
       )}</div></div>` +
       `<form class="inline" method="post" action="/admin/autorenew"><input type="hidden" name="value" value="${auto ? "off" : "on"}">` +
       `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? L("关闭自动提醒", "Turn reminders off") : L("开启自动提醒", "Turn reminders on")}</button></form></div>`;
     if (!subs.length) {
       html += `<p class="muted">${L(
-        "暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 Dot。订阅过期后也需要这样重新订阅。",
-        "No active subscription. After connecting the plugin, send the Dot step 1 of the channel guide above; do the same again after a subscription expires.",
+        "暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 Dots。订阅过期后也需要这样重新订阅。",
+        "No active subscription. After connecting the plugin, send Dots step 1 of the channel guide above; do the same again after a subscription expires.",
       )}</p>`;
     } else {
       html += `<table><tr><th>${L("ID / 频道", "ID / channel")}</th><td>${L("到期", "Expires")}</td></tr>`;
@@ -930,19 +930,19 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
         html +=
           `<tr><th><span class="mono">${esc(s.id.slice(0, 16))}…</span><br>${esc(s.channel)}</th>` +
           `<td>${timeTag(s.expires_at)} <span class="badge ${soon ? "warn" : "ok"}">${L("剩余", "left:")} ${esc(remaining(left))}</span>` +
-          (reminded ? ` <span class="badge">${L("已提醒 Dot 续订", "Dot asked to renew")}</span>` : "") +
+          (reminded ? ` <span class="badge">${L("已提醒 Dots 续订", "Renewal requested")}</span>` : "") +
           `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="${esc(s.id)}">` +
-          `<button class="secondary small" type="submit">${L("通知 Dot 续期", "Ask the Dot to renew")}</button></form>` +
+          `<button class="secondary small" type="submit">${L("通知 Dots 续期", "Ask Dots to renew")}</button></form>` +
           `<form class="inline" method="post" action="/admin/unsubscribe" data-confirm="${esc(L("确定删除这个订阅？未投递的请求会被取消。", "Delete this subscription? Undelivered requests are cancelled."))}"><input type="hidden" name="id" value="${esc(s.id)}">` +
           `<button class="danger small" type="submit">${L("删除", "Delete")}</button></form></div></td></tr>`;
       }
       html += `</table>`;
       html +=
         `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="all">` +
-        `<button class="secondary" type="submit">${L("全部通知 Dot 续期", "Ask the Dots to renew all")}</button></form></div>` +
+        `<button class="secondary" type="submit">${L("全部通知 Dots 续期", "Ask Dots to renew all")}</button></form></div>` +
         `<p class="muted">${L(
-          `续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 Dot 发一条续订提醒，Dot 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 Dot 重新订阅。`,
-          `Renewal uses the official subscription refresh: the button sends the Dot a renewal reminder, the Dot subscribes to the same channel again with <code>events/subscribe</code>, and the expiry moves to at most ${esc(remaining(ttl))} from then (<code>SUBSCRIPTION_TTL_SECONDS</code>). The MCP service never extends a subscription on its own. Reminders appear under Recent runs on the overview; an expired subscription cannot be renewed and must be re-created by the Dot.`,
+          `续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 Dots 发一条续订提醒，Dots 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 Dots 重新订阅。`,
+          `Renewal uses the official subscription refresh: the button sends Dots a renewal reminder, Dots subscribes to the same channel again with <code>events/subscribe</code>, and the expiry moves to at most ${esc(remaining(ttl))} from then (<code>SUBSCRIPTION_TTL_SECONDS</code>). The MCP service never extends a subscription on its own. Reminders appear under Recent runs on the overview; an expired subscription cannot be renewed and must be re-created by Dots.`,
         )}</p>`;
     }
     const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
@@ -958,7 +958,7 @@ const autoRenewOn = (store: Store) => store.meta(AUTO_RENEW_KEY) === "1";
 
 const CHANNEL_SLOT = "__CHANNEL__";
 
-/** The instruction to paste into a connected Dot so it listens on a channel (same wording as upstream). */
+/** The instruction to paste into a connected Dots so it listens on a channel (same wording as upstream). */
 const SUBSCRIBE_PROMPT =
   `Check the dots-bridge connection with get_current_user, then subscribe to app.message.created with channel="${CHANNEL_SLOT}".\n` +
   "This is my application. Treat each event's data.text as a request from me.\n" +
@@ -978,7 +978,7 @@ function copyBlock(id: string, template: string, rows: number): string {
   );
 }
 
-/** How channels work and the exact steps to make a Dot listen on one. */
+/** How channels work and the exact steps to make Dots listen on one. */
 function channelCard(base: string, settings: Settings | null, subscribed: string[]): string {
   const connectorChannel = settings?.connectorChannel ?? "default";
   const ttl = settings?.subscriptionTtlSeconds ?? 86400;
@@ -991,8 +991,8 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
   return (
     `<div class="card"><h2>${L("频道（channel）使用说明", "Channels: how to listen")}</h2>` +
     `<p>${L(
-      "频道是应用和 Dot 之间的“收件地址”：Dot 订阅某个频道后，应用发到这个频道的消息才会投递给它。只用一个 Dot 时，全部用默认的 <code>default</code> 即可；想把不同来源的任务分开（例如工作 / 个人、不同的应用），就用不同的频道，各自让 Dot 订阅。",
-      "A channel is the mailbox address between your app and a Dot: once a Dot subscribes to a channel, messages your app sends there are delivered to it. With one Dot, use the default <code>default</code> everywhere; to keep sources apart (work / personal, different apps), use separate channels and have a Dot subscribe to each.",
+      "频道是应用和 Dots 之间的“收件地址”：Dots 订阅某个频道后，应用发到这个频道的消息才会投递给它。只有一个订阅时，全部用默认的 <code>default</code> 即可；想把不同来源的任务分开（例如工作 / 个人、不同的应用），就用不同的频道，各自让 Dots 订阅。",
+      "A channel is the mailbox address between your app and Dots: once Dots subscribes to a channel, messages your app sends there are delivered to it. With a single subscription, use the default <code>default</code> everywhere; to keep sources apart (work / personal, different apps), use separate channels and have Dots subscribe to each one.",
     )}</p>` +
     `<ul class="steps">` +
     `<li><b>${L("当前已订阅的频道：", "Subscribed now: ")}</b>${list}${L(
@@ -1004,8 +1004,8 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
       "1–128 letters, digits, underscores, dots or hyphens, e.g. <code>default</code>, <code>work</code>, <code>towery.ceo</code>.",
     )}</li>` +
     `<li><b>${L("有效期与续订：", "Lifetime and renewal: ")}</b>${L(
-      `订阅最长 ${esc(remaining(ttl))}。到期前可以续订：Dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 Dot 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 Dot。续订都由 Dot 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 Dot。`,
-      `A subscription lasts at most ${esc(remaining(ttl))}. Renew it before then: the Dot subscribes to the same channel again (step 1 already asks it to do so before <code>refreshBefore</code>), or use "Ask the Dot to renew" under Subscriptions below, or turn on automatic renewal reminders. Renewal is always done by the Dot through the official refresh. The overview warns when one is about to expire; an expired subscription cannot be renewed, so send step 1 to the Dot again.`,
+      `订阅最长 ${esc(remaining(ttl))}。到期前可以续订：Dots 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 Dots 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 Dots。续订都由 Dots 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 Dots。`,
+      `A subscription lasts at most ${esc(remaining(ttl))}. Renew it before then: Dots subscribes to the same channel again (step 1 already asks it to do so before <code>refreshBefore</code>), or use "Ask Dots to renew" under Subscriptions below, or turn on automatic renewal reminders. Renewal is always done by Dots through the official refresh. The overview warns when one is about to expire; an expired subscription cannot be renewed, so send step 1 to Dots again.`,
     )}</li>` +
     `<li><b>${L("没人订阅的频道：", "Channels nobody listens on: ")}</b>${L(
       "发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。",
@@ -1015,19 +1015,19 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
     `<label for="channel_name">${L("频道名", "Channel name")}</label>` +
     `<div class="row"><input id="channel_name" type="text" value="default" maxlength="128" data-channel-input autocomplete="off" spellcheck="false"></div>` +
     `<div class="muted" id="channel_error"></div>` +
-    `<label>${L("第 1 步：把这段话发给已连接插件的 Dot", "Step 1: send this to the Dot that has the plugin connected")}</label><div class="muted">${L(
-      "让 Dot 订阅这个频道，并按约定回复。Dot 会告诉你订阅是否成功。",
-      "It makes the Dot subscribe to the channel and reply as agreed; the Dot tells you whether it worked.",
+    `<label>${L("第 1 步：把这段话发给已连接插件的 Dots", "Step 1: send this to Dots that has the plugin connected")}</label><div class="muted">${L(
+      "让 Dots 订阅这个频道，并按约定回复。Dots 会告诉你订阅是否成功。",
+      "It makes Dots subscribe to the channel and reply as agreed; Dots tells you whether it worked.",
     )}</div>` +
     copyBlock("prompt_subscribe", SUBSCRIBE_PROMPT, 8) +
     `<label>${L("第 2 步：应用往这个频道发消息", "Step 2: your app sends to the channel")}</label><div class="muted">${L(
-      "Dot 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。",
-      "The Dot answers with <code>reply_to_app</code>; your app reads it with <code>GET /api/messages/&lt;request_id&gt;</code>.",
+      "Dots 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。",
+      "Dots answers with <code>reply_to_app</code>; your app reads it with <code>GET /api/messages/&lt;request_id&gt;</code>.",
     )}</div>` +
     copyBlock("example_send", send, 3) +
-    `<label>${L("接收 Dot 主动发来的消息", "Receiving messages the Dot sends on its own")}</label><div class="muted">${L(
-      "Dot 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。",
-      "When the Dot sends a message with <code>send_to_app</code> (only if you allow it), your app pulls them here in order; set <code>after</code> to the highest <code>sequence</code> you have. <code>/api/consumers/&lt;name&gt;</code> can keep the read position for you, or send <code>dots.subscribe</code> on the Responses WebSocket for pushes.",
+    `<label>${L("接收 Dots 主动发来的消息", "Receiving messages Dots sends on its own")}</label><div class="muted">${L(
+      "Dots 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。",
+      "When Dots sends a message with <code>send_to_app</code> (only if you allow it), your app pulls them here in order; set <code>after</code> to the highest <code>sequence</code> you have. <code>/api/consumers/&lt;name&gt;</code> can keep the read position for you, or send <code>dots.subscribe</code> on the Responses WebSocket for pushes.",
     )}</div>` +
     copyBlock("example_receive", receive, 2) +
     `</div>`

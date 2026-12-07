@@ -158,7 +158,7 @@ check("five recent runs listed", rows === 5, runsSection.slice(0, 800));
 check("run status and duration stats shown", /最近一次任务/.test(runsSection) && /平均耗时/.test(runsSection) && /\d+(\.\d)? 秒/.test(runsSection), runsSection.slice(0, 800));
 check(
   "replies shown: summary line and full text",
-  (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">Dot 的回复<\/div><pre class="full">/g) ?? []).length === 5,
+  (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">Dots 的回复<\/div><pre class="full">/g) ?? []).length === 5,
   runsSection.slice(0, 1500),
 );
 const statusSection = html.slice(html.indexOf("<h2>状态</h2>"), html.indexOf('<div class="card" id="runs"'));
@@ -173,6 +173,16 @@ for (const p of ["/admin", "/admin/connect", "/admin/config", "/admin/maintenanc
   if ((await (await fetch(BASE + p, { headers: { cookie: again } })).text()).includes("网桥")) noBridgeWord = false;
 }
 check("no page calls it 网桥", noBridgeWord);
+let singularDot = "";
+for (const p of ["/admin", "/admin/connect", "/admin/config", "/admin/maintenance"]) {
+  for (const l of ["zh", "en"]) {
+    const page = await (await fetch(BASE + p, { headers: { cookie: `${again}; pdmb_lang=${l}` } })).text();
+    const prose = page.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<textarea[\s\S]*?<\/textarea>/g, "");
+    const hit = /(?<![\w-])Dot(?![\w-])/.exec(prose);
+    if (hit) singularDot ||= `${p} (${l}): …${prose.slice(Math.max(0, hit.index - 40), hit.index + 20)}…`;
+  }
+}
+check("pages say Dots, never Dot (product: Personal Dots MCP Bridge)", !singularDot && html.includes("Personal Dots MCP Bridge"), singularDot);
 res = await fetch(BASE + "/admin/runs", { headers: { cookie: again } });
 const fragment = await res.text();
 check("runs fragment for live refresh", res.status === 200 && fragment.startsWith('<div class="card" id="runs"') && !fragment.includes("<html"), fragment.slice(0, 300));
