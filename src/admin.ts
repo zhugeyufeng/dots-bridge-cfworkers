@@ -18,8 +18,8 @@ import {
   type Settings,
   type StoredConfig,
 } from "./config";
-import type { RecentRun, Store } from "./store";
-import { bytesToB64, iso8601, now, safeEqual, sha256Hex, tokenUrlsafe } from "./util";
+import { AUTO_RENEW_KEY, type RecentRun, renewWindow, type Store } from "./store";
+import { BridgeError, bytesToB64, iso8601, now, safeEqual, sha256Hex, tokenUrlsafe } from "./util";
 
 const COOKIE = "dots_admin";
 const SESSION_TTL = 12 * 3600;
@@ -107,7 +107,10 @@ max-height:360px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consola
 color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 ul.steps{padding-left:20px;margin:8px 0}ul.steps li{margin:4px 0}
 #channel_name{max-width:280px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-#channel_error{color:var(--danger)}@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
+#channel_error{color:var(--danger)}
+.autorenew{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;margin-bottom:12px;
+border:1px solid var(--border);border-radius:8px;background:var(--bg)}
+.autorenew>div{flex:1;min-width:220px}@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
 
 const SCRIPT = `
@@ -301,7 +304,7 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
   // First run: nobody owns this bridge yet. The first visitor generates the keys.
   if (unclaimed) {
     if (path === "/admin/setup" && method === "POST") return setup(request, ctx);
-    return page("初始化 dots-bridge", setupPage(missingKeys(env, stored)));
+    return page("初始化 PDMB", setupPage(missingKeys(env, stored)));
   }
 
   if (path === "/admin/login" && method === "POST") {
@@ -385,17 +388,38 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
       ctx.revokeAll(request);
       return redirect("/admin/maintenance?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
     }
+    case "/admin/autorenew": {
+      const on = form.get("value") === "on";
+      store.setMeta(AUTO_RENEW_KEY, on ? "1" : "0");
+      // Turning it on renews anything already due right away (the Durable Object runs the
+      // renewal check after this request) and keeps an alarm set for the next expiry.
+      return redirect(
+        "/admin/connect?ok=" +
+          encodeURIComponent(on ? "已开启自动提醒续期：订阅快到期时会通知 dot 自己续订。" : "已关闭自动提醒续期，订阅到期前请让 dot 续订。"),
+      );
+    }
     case "/admin/renew": {
-      if (!ctx.bridge || !ctx.settings) return redirect("/admin/connect");
+      // Never extends a subscription here: it asks the dot to renew through events/subscribe.
+      if (!ctx.bridge) return redirect("/admin/connect");
       const id = form.get("id") ?? "";
       if (!id) return redirect("/admin/connect");
-      const ttl = ctx.settings.subscriptionTtlSeconds;
-      const renewed = store.renewSubscriptions(ctx.bridge.ownerUserId, id === "all" ? null : id, now() + ttl);
+      const subs = store.subscriptions(ctx.bridge.ownerUserId).filter((s) => id === "all" || s.id === id);
+      let sent = 0;
+      const failed: string[] = [];
+      for (const s of subs) {
+        try {
+          await ctx.bridge.remindRenewal(s.id);
+          sent++;
+        } catch (error) {
+          failed.push(`${s.channel}：${error instanceof BridgeError ? error.message : "发送失败"}`);
+        }
+      }
+      if (!subs.length) return redirect("/admin/connect?err=" + encodeURIComponent("没有有效订阅：已过期的订阅需要让 dot 重新订阅。"));
       return redirect(
         "/admin/connect?" +
-          (renewed
-            ? "ok=" + encodeURIComponent(`已续期 ${renewed} 个订阅，现在起 ${remaining(ttl)}后到期。`)
-            : "err=" + encodeURIComponent("没有可续期的订阅：已过期的订阅需要让 dot 重新订阅，刚续期过的订阅不会再延长。")),
+          (failed.length
+            ? "err=" + encodeURIComponent(`有 ${failed.length} 个提醒没发出去：${failed.join("；")}`)
+            : "ok=" + encodeURIComponent(`已通知 dot 续订 ${sent} 个订阅。dot 用 events/subscribe 续订后，这里的到期时间会更新。`)),
       );
     }
     case "/admin/unsubscribe": {
@@ -432,10 +456,10 @@ async function setup(request: Request, ctx: AdminContext): Promise<Response> {
 
 function setupPage(missing: string[]): string {
   return (
-    `<header><h1>初始化 dots-bridge</h1></header>` +
+    `<header><h1>初始化 PDMB</h1><div class="muted">Personal Dot MCP Bridge · 个人 Dot 消息桥接工具</div></header>` +
     `<div class="card"><h2>生成密钥</h2>` +
     `<p>尚未配置所需的密钥：${missing.map((k) => `<code>${esc(k)}</code>`).join("、")}。点击下方按钮会随机生成并保存在本 Worker 的 Durable Object 中。</p>` +
-    `<div class="notice warn">第一个完成初始化的人将成为这个网桥的所有者。部署后请立即完成这一步。` +
+    `<div class="notice warn">第一个完成初始化的人将成为这个 MCP 服务的所有者。部署后请立即完成这一步。` +
     `生成后页面会显示一次 <code>OWNER_KEY</code>，它是登录本页面和 OAuth 同意页的密码，请妥善保存。</div>` +
     `<form method="post" action="/admin/setup"><button type="submit">生成密钥并完成初始化</button></form>` +
     `<p class="muted">如果更希望使用 Worker Secret，也可以运行 <code>node scripts/gen-secrets.mjs</code> 并用 <code>npx wrangler secret put</code> 设置；Secret 会优先于此处生成的值。</p>` +
@@ -445,7 +469,7 @@ function setupPage(missing: string[]): string {
 
 function loginPage(error?: string): string {
   return (
-    `<header><h1>dots-bridge 管理</h1></header>` +
+    `<header><h1>PDMB 管理</h1><div class="muted">Personal Dot MCP Bridge · 个人 Dot 消息桥接工具</div></header>` +
     (error ? `<div class="notice err">${esc(error)}</div>` : "") +
     `<div class="card"><h2>登录</h2><form method="post" action="/admin/login">` +
     `<label for="owner_key">所有者密钥（OWNER_KEY）</label>` +
@@ -508,6 +532,7 @@ function source(r: RecentRun): string {
   } catch {
     /* keep empty */
   }
+  if (metadata.kind === "renewal_reminder") return "续订提醒";
   const protocol = typeof metadata.protocol === "string" ? metadata.protocol : null;
   const names: Record<string, string> = {
     "chat.completions": "OpenAI Chat",
@@ -583,7 +608,7 @@ function runsCard(runs: RecentRun[]): string {
       `</details></td></tr>`;
   }
   html += `</table></div>`;
-  html += `<p class="muted">耗时 = bridge 收到任务到收到 dots 最终回复的时间，基本就是 dots 自己的处理时间。Towery 的读取和发送两步由 bridge 在本机完成，不计入这里。</p></div>`;
+  html += `<p class="muted">耗时 = MCP 服务收到任务到收到 dots 最终回复的时间，基本就是 dots 自己的处理时间。Towery 的读取和发送两步由 MCP 服务通过本机 agent 完成，不计入这里。</p></div>`;
   return html;
 }
 
@@ -604,12 +629,30 @@ function layout(active: PageId, url: URL, body: string): string {
   const err = url.searchParams.get("err");
   const nav = PAGES.map((p) => `<a href="${p.path}"${p.id === active ? ` class="active" aria-current="page"` : ""}>${esc(p.label)}</a>`).join("");
   return (
-    `<header class="top"><div class="brand">dots-bridge</div><nav>${nav}</nav>` +
+    `<header class="top"><div class="brand" title="Personal Dot MCP Bridge（个人 Dot 消息桥接工具）">PDMB</div><nav>${nav}</nav>` +
     `<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">退出登录</button></form></header>` +
     (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
     (err ? `<div class="notice err">${esc(err)}</div>` : "") +
     body
   );
+}
+
+/**
+ * When the running deployment started: the upload time from the version_metadata binding,
+ * or (local dev, older deploys without the binding) the first time this version handled a request.
+ */
+function deployInfo(ctx: AdminContext): { since: number; version: string; fromMetadata: boolean } {
+  const meta = ctx.env.CF_VERSION_METADATA;
+  const version = meta?.id ?? "";
+  const stamp = meta?.timestamp ? Date.parse(meta.timestamp) / 1000 : NaN;
+  if (Number.isFinite(stamp) && stamp > 0 && stamp <= now() + 60) return { since: stamp, version, fromMetadata: true };
+  const key = "first_seen:" + (version || "unknown");
+  let seen = Number(ctx.store.meta(key));
+  if (!Number.isFinite(seen) || seen <= 0) {
+    seen = now();
+    ctx.store.setMeta(key, String(seen));
+  }
+  return { since: seen, version, fromMetadata: false };
 }
 
 function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
@@ -625,12 +668,34 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     if (!subs.length) todo.push("dots 还没有订阅 app.message.created，任务发不出去（见“连接 dots”页）");
     for (const s of subs) {
       if (expiringSoon(s.expires_at - now(), ttl)) {
-        todo.push(`频道 ${s.channel} 的订阅将在 ${remaining(s.expires_at - now())}后到期，到“连接 dots”页续期`);
+        const reminded = ctx.bridge.remindedFor(s) ? "，已通知 dot 续订，等它完成" : "，到“连接 dots”页通知 dot 续订";
+        todo.push(`频道 ${s.channel} 的订阅将在 ${remaining(s.expires_at - now())}后到期${reminded}`);
       }
     }
   }
+  const deploy = deployInfo(ctx);
+  const up = now() - deploy.since;
   let html = `<div class="card"><h2>状态</h2>`;
-  html += configError ? `<div class="notice err">配置错误：${esc(configError)}</div>` : `<div class="notice ok">网桥运行正常。</div>`;
+  html += configError
+    ? `<div class="notice err">配置错误：${esc(configError)}</div>`
+    : `<div class="notice ok">MCP 服务运行正常，本次部署已运行 ${esc(remaining(up))}。</div>`;
+  if (ctx.bridge) {
+    const s = ctx.store.runStats(deploy.since);
+    html += `<div class="stats">`;
+    html += `<div><b>${esc(remaining(up))}</b>${configError ? "运行时间" : "正常运行时间"}</div>`;
+    html += `<div><b>${s.total}</b>部署以来处理的任务</div>`;
+    html += `<div><b>${s.replied}</b>已回复</div>`;
+    html += `<div><b>${s.failed}</b>失败 / 超时</div>`;
+    html += `<div><b>${s.pending}</b>进行中</div>`;
+    html += `<div><b>${s.avgSeconds !== null ? esc(duration(s.avgSeconds)) : "—"}</b>平均耗时</div>`;
+    html += `</div>`;
+    html +=
+      `<p class="muted">部署于 ${timeTag(deploy.since)}` +
+      (deploy.version ? ` · 版本 <code>${esc(deploy.version.slice(0, 8))}</code>` : "") +
+      (deploy.fromMetadata ? "" : "（未取到部署时间，按本版本首次运行的时间计算）") +
+      (s.cancelled ? ` · 另有 ${s.cancelled} 个被新请求取代而取消` : "") +
+      `。任务数包括 HTTP API 和模型 API（含 Towery）发来的请求；在“维护”页清理过的旧请求不再计入。</p>`;
+  }
   if (todo.length) html += `<ul>${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
   return html + `</div>`;
 }
@@ -668,6 +733,12 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
   else {
     const subs = ctx.store.subscriptions(bridge.ownerUserId);
     const ttl = settings?.subscriptionTtlSeconds ?? 86400;
+    const auto = autoRenewOn(ctx.store);
+    html +=
+      `<div class="autorenew"><div><b>自动提醒续期：</b><span class="badge ${auto ? "ok" : ""}">${auto ? "已开启" : "已关闭"}</span>` +
+      `<div class="muted">开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 dot 发一条续订提醒（每次到期只发一次），由 dot 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。</div></div>` +
+      `<form class="inline" method="post" action="/admin/autorenew"><input type="hidden" name="value" value="${auto ? "off" : "on"}">` +
+      `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? "关闭自动提醒" : "开启自动提醒"}</button></form></div>`;
     if (!subs.length) {
       html += `<p class="muted">暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 dot。订阅过期后也需要这样重新订阅。</p>`;
     } else {
@@ -675,19 +746,21 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
       for (const s of subs) {
         const left = s.expires_at - now();
         const soon = expiringSoon(left, ttl);
+        const reminded = bridge.remindedFor(s);
         html +=
           `<tr><th><span class="mono">${esc(s.id.slice(0, 16))}…</span><br>${esc(s.channel)}</th>` +
           `<td>${timeTag(s.expires_at)} <span class="badge ${soon ? "warn" : "ok"}">剩余 ${esc(remaining(left))}</span>` +
+          (reminded ? ` <span class="badge">已提醒 dot 续订</span>` : "") +
           `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="${esc(s.id)}">` +
-          `<button class="secondary small" type="submit">续期 ${esc(remaining(ttl))}</button></form>` +
+          `<button class="secondary small" type="submit">通知 dot 续期</button></form>` +
           `<form class="inline" method="post" action="/admin/unsubscribe" data-confirm="确定删除这个订阅？未投递的请求会被取消。"><input type="hidden" name="id" value="${esc(s.id)}">` +
           `<button class="danger small" type="submit">删除</button></form></div></td></tr>`;
       }
       html += `</table>`;
       html +=
         `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="all">` +
-        `<button class="secondary" type="submit">全部续期</button></form></div>` +
-        `<p class="muted">续期把到期时间改为现在起 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>），由网桥直接完成，不需要 dot 参与。已经过期的订阅无法续期，需要让 dot 重新订阅。若 dot 的回调地址已失效，投递时会收到 410，网桥会自动删除该订阅。</p>`;
+        `<button class="secondary" type="submit">全部通知 dot 续期</button></form></div>` +
+        `<p class="muted">续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 dot 发一条续订提醒，dot 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 dot 重新订阅。</p>`;
     }
     const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
     html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${timeTag(now())}</p>`;
@@ -707,7 +780,9 @@ function remaining(seconds: number): string {
 }
 
 /** Warn when less than a day (or a quarter of the lifetime, for short lifetimes) is left. */
-const expiringSoon = (left: number, ttl: number) => left < Math.min(86400, ttl / 4);
+const expiringSoon = (left: number, ttl: number) => left < renewWindow(ttl);
+
+const autoRenewOn = (store: Store) => store.meta(AUTO_RENEW_KEY) === "1";
 
 const CHANNEL_SLOT = "__CHANNEL__";
 
@@ -746,7 +821,7 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
     `<ul class="steps">` +
     `<li><b>当前已订阅的频道：</b>${list}。模型 API 兼容接口（Chat / Responses / Anthropic / Gemini 以及 Towery 成员）发出的请求走频道 <code>${esc(connectorChannel)}</code>（<code>CONNECTOR_CHANNEL</code>）。</li>` +
     `<li><b>频道名：</b>1–128 个字母、数字、下划线、点或连字符，例如 <code>default</code>、<code>work</code>、<code>towery.ceo</code>。</li>` +
-    `<li><b>有效期与续订：</b>订阅最长 ${esc(remaining(ttl))}。到期前可以续订：dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“续期”。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 dot。</li>` +
+    `<li><b>有效期与续订：</b>订阅最长 ${esc(remaining(ttl))}。到期前可以续订：dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 dot 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 dot。续订都由 dot 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 dot。</li>` +
     `<li><b>没人订阅的频道：</b>发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。</li>` +
     `</ul>` +
     `<label for="channel_name">频道名</label>` +
@@ -861,7 +936,7 @@ function dashboardPage(path: string, url: URL, ctx: AdminContext, stored: Stored
         : entry.id === "config"
           ? configPage(url, ctx, stored)
           : maintenancePage(ctx);
-  return page(`${entry.label} · dots-bridge`, layout(entry.id, url, body));
+  return page(`${entry.label} · PDMB`, layout(entry.id, url, body));
 }
 
 /** The runs card alone, for the overview page's live refresh. */

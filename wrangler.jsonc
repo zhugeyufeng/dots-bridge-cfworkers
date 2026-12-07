@@ -10,6 +10,9 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BridgeObject"] }],
 
+  // Version ID and upload time of the running deployment (admin page: uptime and tasks since deploy).
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
+
   // Non-secret settings. Secrets (OWNER_KEY, API_KEY, STORAGE_KEY) are set with
   // `npx wrangler secret put <NAME>`; see README.
   "vars": {

@@ -157,6 +157,11 @@ const REPORT = "REPORT-CONTENT";
 const dotFile = { download_url: `http://127.0.0.1:${HOOK_PORT}/dl/report.txt`, file_id: "file-openai-1", file_name: "report.txt", mime_type: "text/plain" };
 async function dotReply(received, attachments = []) {
   receivedTexts.push(received);
+  // A [PDMB] renewal reminder: renew through the official refresh (subscribe again), then reply.
+  if (received.startsWith("[PDMB] Subscription renewal needed")) {
+    const r = await rpc("events/subscribe", { name: "app.message.created", arguments: {}, delivery: { mode: "webhook", url: HOOK_URL, secret: SECRET } });
+    return "renewed, refreshBefore " + r.result?.refreshBefore;
+  }
   const toolList = received.indexOf("\n\n---\n[dots-bridge] The app that sent");
   let body = toolList >= 0 ? received.slice(0, toolList) : received;
   body = body.replace(/^\[dots-bridge\] Standing instructions[\s\S]*?\n---\n\n/, "").replace(/^\[dots-bridge\] \(The app's standing[^\n]*\n\n/, "");
@@ -750,12 +755,35 @@ async function main() {
   check("overview warns about the expiring subscription", /频道 default 的订阅将在 \d+ 分后到期/.test(adminHtml), adminHtml.slice(adminHtml.indexOf("<h2>状态"), adminHtml.indexOf("<h2>状态") + 600));
   adminHtml = await (await fetch(BASE + "/admin/connect", { headers: { cookie: adminCookie } })).text();
   check("connect page marks it as expiring soon", /badge warn">剩余 \d+ 分/.test(adminHtml) && adminHtml.includes('action="/admin/renew"'));
+  // "通知 dot 续期": the bridge only reminds; the dot renews through events/subscribe.
+  const expiresIn = async () => Date.parse((await api("GET", "/api/subscriptions")).data?.subscriptions?.[0]?.expires_at) - Date.now();
+  const remindersBefore = receivedTexts.filter((t) => t.startsWith("[PDMB] Subscription renewal needed")).length;
   const renewRes = await adminPost("/admin/renew", { id: "all" }, adminCookie);
-  check("renew all from the admin page", renewRes.status === 303 && (renewRes.headers.get("location") ?? "").includes("ok="), renewRes.headers.get("location"));
-  a = await api("GET", "/api/subscriptions");
-  check("renewed to the full lifetime (7 days)", Date.parse(a.data?.subscriptions?.[0]?.expires_at) - Date.now() > 6.9 * 86400 * 1000, a.data);
+  check("renew button sends a reminder", renewRes.status === 303 && (renewRes.headers.get("location") ?? "").includes("ok="), renewRes.headers.get("location"));
+  check("the bridge did not extend the subscription itself", (await expiresIn()) < 120 * 1000);
+  const renewedByDot = await waitFor(async () => ((await expiresIn()) > 6.9 * 86400 * 1000 ? true : null));
+  check(
+    "the dot got the reminder and renewed with events/subscribe",
+    !!renewedByDot && receivedTexts.filter((t) => t.startsWith("[PDMB] Subscription renewal needed")).length === remindersBefore + 1,
+  );
   adminHtml = await (await fetch(BASE + "/admin", { headers: { cookie: adminCookie } })).text();
   check("warning gone after renewal", !adminHtml.includes("的订阅将在"));
+  check("the reminder shows up in recent runs", adminHtml.includes("续订提醒"));
+
+  // Automatic reminders: when on, a subscription about to expire triggers one reminder.
+  const shorten = () =>
+    rpc("events/subscribe", { name: "app.message.created", arguments: {}, delivery: { mode: "webhook", url: HOOK_URL, secret: SECRET }, ttlMs: 60000 });
+  let toggle = await adminPost("/admin/autorenew", { value: "on" }, adminCookie);
+  check("automatic reminders switched on", toggle.status === 303 && (toggle.headers.get("location") ?? "").includes("ok="), toggle.headers.get("location"));
+  adminHtml = await (await fetch(BASE + "/admin/connect", { headers: { cookie: adminCookie } })).text();
+  check("connect page shows automatic reminders on", adminHtml.includes(">已开启<") && adminHtml.includes("关闭自动提醒"));
+  await shorten();
+  const autoRenewed = await waitFor(async () => ((await expiresIn()) > 6.9 * 86400 * 1000 ? true : null));
+  check("an automatic reminder makes the dot renew", !!autoRenewed);
+  toggle = await adminPost("/admin/autorenew", { value: "off" }, adminCookie);
+  await shorten();
+  await sleep(1500);
+  check("with automatic reminders off nothing renews it", (await expiresIn()) < 120 * 1000);
 
   console.log("Maintenance");
   a = await api("POST", "/api/admin/prune", { days: 30 });

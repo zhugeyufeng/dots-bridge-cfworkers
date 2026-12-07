@@ -11,6 +11,8 @@ function toolMode(env: Env): ToolMode {
 
 export interface Env {
   BRIDGE: DurableObjectNamespace;
+  /** wrangler.jsonc version_metadata: the running deployment's version ID and upload time. */
+  CF_VERSION_METADATA?: { id?: string; tag?: string; timestamp?: string };
   // Secrets (wrangler secret put ...)
   OWNER_KEY: string;
   API_KEY: string;

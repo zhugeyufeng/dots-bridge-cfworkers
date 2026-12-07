@@ -157,6 +157,28 @@ export class Cipher {
     return bytesToB64(out);
   }
 
+  /** Encrypt bytes: 12-byte IV followed by the ciphertext; `aad` binds it to its place (e.g. file chunk). */
+  async encryptBytes(plain: Uint8Array, aad: string): Promise<Uint8Array> {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(aad) }, await this.keyPromise, plain),
+    );
+    const out = new Uint8Array(iv.length + data.length);
+    out.set(iv);
+    out.set(data, iv.length);
+    return out;
+  }
+
+  async decryptBytes(sealed: Uint8Array, aad: string): Promise<Uint8Array> {
+    return new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: sealed.subarray(0, 12), additionalData: encoder.encode(aad) },
+        await this.keyPromise,
+        sealed.subarray(12),
+      ),
+    );
+  }
+
   async decrypt(token: string): Promise<string> {
     const bytes = b64ToBytes(token);
     const plain = await crypto.subtle.decrypt(

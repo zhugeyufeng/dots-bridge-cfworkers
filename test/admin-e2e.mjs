@@ -140,6 +140,18 @@ check(
   (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">dots 的回复<\/div><pre class="full">/g) ?? []).length === 5,
   runsSection.slice(0, 1500),
 );
+const statusSection = html.slice(html.indexOf("<h2>状态</h2>"), html.indexOf('<div class="card" id="runs"'));
+const handled = Number(/<b>(\d+)<\/b>部署以来处理的任务/.exec(statusSection)?.[1] ?? -1);
+check(
+  "status card: MCP 服务 wording, uptime and tasks since deploy",
+  statusSection.includes("MCP 服务运行正常") && statusSection.includes("正常运行时间") && handled >= 20 && statusSection.includes("部署于 <time"),
+  statusSection.slice(0, 1200),
+);
+let noBridgeWord = true;
+for (const p of ["/admin", "/admin/connect", "/admin/config", "/admin/maintenance"]) {
+  if ((await (await fetch(BASE + p, { headers: { cookie: again } })).text()).includes("网桥")) noBridgeWord = false;
+}
+check("no page calls it 网桥", noBridgeWord);
 res = await fetch(BASE + "/admin/runs", { headers: { cookie: again } });
 const fragment = await res.text();
 check("runs fragment for live refresh", res.status === 200 && fragment.startsWith('<div class="card" id="runs"') && !fragment.includes("<html"), fragment.slice(0, 300));

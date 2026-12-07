@@ -5,13 +5,23 @@
  * FILE_TTL_SECONDS and are linked to the messages that carry them ("msg:<request_id>" for
  * application requests, "rcv:<received id>" for replies, progress and pushes).
  *
+ * Contents and file names are encrypted at the application layer with AES-256-GCM under
+ * STORAGE_KEY before they reach SQLite: each chunk is sealed separately with its own IV and
+ * bound to "<file id>:<chunk index>", so chunks cannot be swapped or moved between files.
+ * Size, media type and the plaintext SHA-256 stay readable (used for limits and integrity).
+ *
  * Anyone holding a signed link can download a file until the link expires: dots and the
  * agents that relay Towery attachments cannot send the application API key. Upload links
  * work the same way, so an agent can upload a local file without seeing a secret.
  */
 
 import type { Store } from "./store";
-import { b64ToBytes, b64url, BridgeError, iso8601, now, sha256Hex, tokenUrlsafe, uuidHex } from "./util";
+import { b64ToBytes, b64url, BridgeError, type Cipher, iso8601, now, sha256Hex, tokenUrlsafe, uuidHex } from "./util";
+
+/** First byte of a stored chunk: 1 = AES-256-GCM sealed (anything else is a legacy plaintext chunk). */
+const SEALED = 1;
+/** Prefix of an encrypted file name in the files table. */
+const NAME_PREFIX = "enc:";
 import { validateUrl } from "./webhooks";
 
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -79,7 +89,20 @@ const INLINE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "a
 export class Files {
   private key: Promise<CryptoKey> | null = null;
 
-  constructor(private store: Store) {}
+  constructor(
+    private store: Store,
+    private cipher: Cipher,
+  ) {}
+
+  /** The file's real name (stored encrypted). */
+  async nameOf(info: FileInfo): Promise<string> {
+    if (!info.name.startsWith(NAME_PREFIX)) return info.name;
+    try {
+      return await this.cipher.decrypt(info.name.slice(NAME_PREFIX.length));
+    } catch {
+      return defaultName(info.mime, 0);
+    }
+  }
 
   private signingKey(): Promise<CryptoKey> {
     if (!this.key) {
@@ -128,9 +151,11 @@ export class Files {
     }
     this.prune();
     const type = cleanMime(mime);
+    const id = "file_" + uuidHex();
+    const plainName = safeName(name, defaultName(type, index));
     const info: FileInfo = {
-      id: "file_" + uuidHex(),
-      name: safeName(name, defaultName(type, index)),
+      id,
+      name: NAME_PREFIX + (await this.cipher.encrypt(plainName)),
       mime: type,
       size: bytes.length,
       sha256: await sha256Hex(bytes),
@@ -138,6 +163,16 @@ export class Files {
       expires_at: now() + FILE_TTL_SECONDS,
       source,
     };
+    // Seal every chunk before the (synchronous) transaction.
+    const sealed: Uint8Array[] = [];
+    const count = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
+    for (let idx = 0; idx < count; idx++) {
+      const body = await this.cipher.encryptBytes(bytes.subarray(idx * CHUNK_BYTES, (idx + 1) * CHUNK_BYTES), `${id}:${idx}`);
+      const chunk = new Uint8Array(body.length + 1);
+      chunk[0] = SEALED;
+      chunk.set(body, 1);
+      sealed.push(chunk);
+    }
     this.store.tx(() => {
       const used = this.store.first<{ n: number }>("SELECT coalesce(sum(size), 0) AS n FROM files")?.n ?? 0;
       if (used + bytes.length > MAX_TOTAL_BYTES) throw new BridgeError("storage_full", "Attachment storage is full; try again after old files expire.", 507);
@@ -145,11 +180,7 @@ export class Files {
         "INSERT INTO files (id, name, mime, size, sha256, created_at, expires_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         info.id, info.name, info.mime, info.size, info.sha256, info.created_at, info.expires_at, info.source,
       );
-      const count = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
-      for (let idx = 0; idx < count; idx++) {
-        const chunk = bytes.slice(idx * CHUNK_BYTES, (idx + 1) * CHUNK_BYTES);
-        this.store.run("INSERT INTO file_chunks (file_id, idx, data) VALUES (?, ?, ?)", info.id, idx, chunk.buffer);
-      }
+      sealed.forEach((chunk, idx) => this.store.run("INSERT INTO file_chunks (file_id, idx, data) VALUES (?, ?, ?)", id, idx, chunk.buffer));
     });
     return info;
   }
@@ -159,14 +190,19 @@ export class Files {
     return this.store.first<FileInfo>("SELECT * FROM files WHERE id=? AND expires_at>?", id, now());
   }
 
-  read(id: string): Uint8Array {
-    const chunks = this.store.all<{ data: ArrayBuffer }>("SELECT data FROM file_chunks WHERE file_id=? ORDER BY idx", id);
-    const size = chunks.reduce((n, c) => n + c.data.byteLength, 0);
-    const out = new Uint8Array(size);
+  /** The file's plaintext: every chunk decrypted and checked against its place in the file. */
+  async read(id: string): Promise<Uint8Array> {
+    const rows = this.store.all<{ idx: number; data: ArrayBuffer }>("SELECT idx, data FROM file_chunks WHERE file_id=? ORDER BY idx", id);
+    const parts: Uint8Array[] = [];
+    for (const row of rows) {
+      const raw = new Uint8Array(row.data);
+      parts.push(raw[0] === SEALED ? await this.cipher.decryptBytes(raw.subarray(1), `${id}:${row.idx}`) : raw);
+    }
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
     let offset = 0;
-    for (const c of chunks) {
-      out.set(new Uint8Array(c.data), offset);
-      offset += c.data.byteLength;
+    for (const p of parts) {
+      out.set(p, offset);
+      offset += p.length;
     }
     return out;
   }
@@ -197,15 +233,16 @@ export class Files {
 
   // ----- links -----
 
-  async downloadUrl(info: FileInfo, base: string, ttlSeconds: number): Promise<{ url: string; expires: number }> {
+  async downloadUrl(info: FileInfo, name: string, base: string, ttlSeconds: number): Promise<{ url: string; expires: number }> {
     const expires = Math.floor(Math.min(info.expires_at, now() + ttlSeconds));
     const signature = await this.sign(`dl:${info.id}:${expires}`);
-    return { url: `${base}/files/${info.id}/${encodeURIComponent(info.name)}?e=${expires}&s=${signature}`, expires };
+    return { url: `${base}/files/${info.id}/${encodeURIComponent(name)}?e=${expires}&s=${signature}`, expires };
   }
 
   async publicFile(info: FileInfo, base: string, ttlSeconds = 86400): Promise<PublicFile> {
-    const { url, expires } = await this.downloadUrl(info, base, ttlSeconds);
-    return { file_id: info.id, name: info.name, mime_type: info.mime, size: info.size, download_url: url, expires_at: iso8601(expires) };
+    const name = await this.nameOf(info);
+    const { url, expires } = await this.downloadUrl(info, name, base, ttlSeconds);
+    return { file_id: info.id, name, mime_type: info.mime, size: info.size, download_url: url, expires_at: iso8601(expires) };
   }
 
   async publicFiles(infos: FileInfo[], base: string, ttlSeconds = 86400): Promise<PublicFile[]> {
@@ -230,15 +267,21 @@ export class Files {
     return this.serve(id);
   }
 
-  serve(id: string): Response {
+  async serve(id: string): Promise<Response> {
     const info = this.info(id);
     if (!info) return new Response("Not found.", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
     const inline = INLINE.has(info.mime);
-    return new Response(this.read(info.id), {
+    let body: Uint8Array;
+    try {
+      body = await this.read(info.id);
+    } catch {
+      return new Response("This file cannot be decrypted with the current STORAGE_KEY.", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    return new Response(body, {
       headers: {
         "content-type": inline ? info.mime : "application/octet-stream",
-        "content-length": String(info.size),
-        "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(info.name)}`,
+        "content-length": String(body.length),
+        "content-disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(await this.nameOf(info))}`,
         "content-security-policy": "sandbox; default-src 'none'",
         "cache-control": "private, max-age=300",
       },

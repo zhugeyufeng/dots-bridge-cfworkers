@@ -13,7 +13,7 @@ import { type AdminContext, handleAdmin } from "./admin";
 import { handleMcp } from "./mcp";
 import { PersonalOAuth } from "./oauth";
 import { OpenAIConnector } from "./openai/connector";
-import { Store } from "./store";
+import { AUTO_RENEW_KEY, renewWindow, Store } from "./store";
 import { BridgeError, json, now, safeEqual } from "./util";
 import { makeWebhookPost } from "./webhooks";
 
@@ -93,6 +93,34 @@ export class BridgeObject extends DurableObject<Env> {
       }
     }
     await this.reschedule();
+    await this.remindRenewals();
+  }
+
+  /**
+   * Admin "自动提醒续期": when a subscription has less than a day left, ask its dot (once per
+   * expiry) to renew it through the official events/subscribe refresh. The bridge never
+   * extends a subscription itself. An alarm is kept for the next one that will be due, so
+   * reminders go out even without traffic.
+   */
+  private async remindRenewals(): Promise<void> {
+    if (!this.settings || !this.bridge || this.store.meta(AUTO_RENEW_KEY) !== "1") return;
+    const window = renewWindow(this.settings.subscriptionTtlSeconds);
+    let next: number | null = null;
+    for (const sub of this.store.subscriptions(this.settings.ownerUserId)) {
+      if (this.bridge.remindedFor(sub)) continue;
+      const due = sub.expires_at - window;
+      if (due > now()) {
+        if (next === null || due < next) next = due;
+        continue;
+      }
+      try {
+        const requestId = await this.bridge.remindRenewal(sub.id);
+        console.log(JSON.stringify({ event: "renewal_reminder_sent", subscription_id: sub.id, request_id: requestId }));
+      } catch (error) {
+        console.warn(JSON.stringify({ event: "renewal_reminder_failed", subscription_id: sub.id, code: error instanceof BridgeError ? error.code : "error" }));
+      }
+    }
+    if (next !== null) await this.scheduleDelivery(next);
   }
 
   private adminContext(): AdminContext {
@@ -118,6 +146,11 @@ export class BridgeObject extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const response = await this.route(request);
+    try {
+      await this.remindRenewals();
+    } catch (error) {
+      console.error("Renewal reminder error", (error as Error)?.name);
+    }
     if (response.status === 101) return response;
     const headers = new Headers(response.headers);
     if (!headers.has("cache-control")) headers.set("cache-control", "no-store");

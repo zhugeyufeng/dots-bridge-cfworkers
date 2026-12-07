@@ -104,6 +104,15 @@ export interface MessageRow {
   creation_order?: number;
 }
 
+export interface RunStats {
+  total: number;
+  replied: number;
+  cancelled: number;
+  failed: number;
+  pending: number;
+  avgSeconds: number | null;
+}
+
 export interface RecentRun {
   request_id: string;
   channel: string;
@@ -135,6 +144,12 @@ export interface ReceivedRow {
   fingerprint: string;
   superseded_by: string | null;
 }
+
+/** A subscription counts as "expiring soon" (and auto-renew acts) within a day, or a quarter of short lifetimes. */
+export const renewWindow = (ttl: number): number => Math.min(86400, ttl / 4);
+
+/** bridge_meta key of the admin page's automatic renewal reminder switch ("1" = on). */
+export const AUTO_RENEW_KEY = "auto_renew";
 
 export interface SubscriptionRow {
   id: string;
@@ -263,17 +278,6 @@ export class Store {
         "WHERE subscription_id=? AND delivery_status IN ('queued','delivering')",
       reason,
       subscriptionId,
-    );
-  }
-
-  /**
-   * Push active subscriptions' expiry out to `expiresAt` (admin "续期"); `id` null renews all.
-   * Expired ones are left alone: a lapsed subscription must be re-created by the dot.
-   */
-  renewSubscriptions(owner: string, id: string | null, expiresAt: number): number {
-    return this.run(
-      "UPDATE subscriptions SET expires_at=? WHERE owner=? AND expires_at>? AND expires_at<?" + (id === null ? "" : " AND id=?"),
-      ...[expiresAt, owner, now(), expiresAt, ...(id === null ? [] : [id])],
     );
   }
 
@@ -636,6 +640,26 @@ export class Store {
         "FROM messages WHERE delivery_status IN ('queued','delivering')",
     );
     return row?.t ?? null;
+  }
+
+  /** How the requests created since `since` (seconds) ended up, for the admin status card. */
+  runStats(since: number): RunStats {
+    const t = now();
+    const row = this.first<Record<string, number | null>>(
+      "SELECT count(*) AS total, " +
+        "coalesce(sum(reply IS NOT NULL), 0) AS replied, " +
+        "coalesce(sum(reply IS NULL AND reply_cancelled=1), 0) AS cancelled, " +
+        "coalesce(sum(reply IS NULL AND reply_cancelled=0 AND (delivery_status IN ('failed','cancelled') OR expires_at<=?)), 0) AS failed, " +
+        "avg(CASE WHEN reply IS NOT NULL THEN replied_at - created_at END) AS avg_seconds " +
+        "FROM messages WHERE created_at>=?",
+      t,
+      since,
+    );
+    const total = Number(row?.total ?? 0);
+    const replied = Number(row?.replied ?? 0);
+    const cancelled = Number(row?.cancelled ?? 0);
+    const failed = Number(row?.failed ?? 0);
+    return { total, replied, cancelled, failed, pending: total - replied - cancelled - failed, avgSeconds: row?.avg_seconds ?? null };
   }
 
   /** The most recent requests, newest first, for the admin page's run history. */

@@ -20,6 +20,9 @@ import {
 import { signedBody, signingKey, validateUrl, WebhookDestinationError, type WebhookPost } from "./webhooks";
 import { FILE_ID_RE, type FileInfo, Files, MAX_ATTACHMENTS, type PublicFile } from "./files";
 
+/** bridge_meta key prefix: the subscription expiry a renewal reminder was sent for. */
+const RENEWAL_NOTICE_PREFIX = "renew_notice:";
+
 const attachmentSchema = {
   type: "object",
   properties: {
@@ -142,7 +145,7 @@ export class DotsBridge {
     private scheduleDelivery: (atSeconds: number) => Promise<void>,
   ) {
     this.cipher = new Cipher(settings.storageKey);
-    this.files = new Files(store);
+    this.files = new Files(store, this.cipher);
   }
 
   // ----- attachments -----
@@ -161,6 +164,39 @@ export class DotsBridge {
       ids.push(info.id);
     }
     return ids;
+  }
+
+  // ----- subscription renewal (official refresh by the dot) -----
+
+  /**
+   * Ask the dot behind a subscription to renew it the official way: an ordinary request on
+   * that subscription asking it to call events/subscribe again with the same channel. The
+   * bridge never extends a subscription itself. Remembers the expiry it reminded about, so
+   * automatic reminders go out once per expiry. Returns the reminder's request ID.
+   */
+  async remindRenewal(subscriptionId: string): Promise<string> {
+    const sub = this.store.subscriptions(this.ownerUserId).find((s) => s.id === subscriptionId);
+    if (!sub) throw new BridgeError("subscription_not_found", "No active subscription with this ID; expired ones must be re-created by the dot.", 404);
+    const text =
+      `[PDMB] Subscription renewal needed.\n` +
+      `Your subscription to app.message.created for channel "${sub.channel}" expires at ${iso8601(sub.expires_at)}. ` +
+      `Renew it now with the official refresh: call events/subscribe for app.message.created with channel="${sub.channel}" ` +
+      `and the same webhook delivery as before. Then call reply_to_app for this request_id with "renewed" and the new refreshBefore.`;
+    const result = await this.submit({
+      text,
+      channel: sub.channel,
+      subscription_id: sub.id,
+      metadata: { kind: "renewal_reminder", subscription_id: sub.id, expires_at: iso8601(sub.expires_at) },
+      idempotency_key: null,
+      attachments: [],
+    });
+    this.store.setMeta(RENEWAL_NOTICE_PREFIX + sub.id, String(sub.expires_at));
+    return result.request_id as string;
+  }
+
+  /** Whether a renewal reminder already went out for this subscription's current expiry. */
+  remindedFor(sub: { id: string; expires_at: number }): boolean {
+    return this.store.meta(RENEWAL_NOTICE_PREFIX + sub.id) === String(sub.expires_at);
   }
 
   /** The files attached to one received message (reply, progress or push). */

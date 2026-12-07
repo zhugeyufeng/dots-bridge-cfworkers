@@ -1,6 +1,8 @@
-# dots-bridge-cfworkers
+# Personal Dot MCP Bridge（PDMB）
 
-把 [uezo/dots-bridge](https://github.com/uezo/dots-bridge)（Python 版，v0.6.0）移植到 **Cloudflare Workers + Durable Objects (SQLite)** 上运行。
+**Personal Dot MCP Bridge**（个人 Dot 消息桥接工具，简称 **PDMB**）：把你自己的应用、模型 API 客户端和 Towery 接到 ChatGPT 里的 dot 上的单用户 MCP 服务。下文提到的“网桥”“MCP 服务”都指 PDMB。代码仓库仍叫 `dots-bridge-cfworkers`，MCP 服务信息里的 `name` 仍是 `dots-bridge`（兼容上游客户端），`title` 是 `Personal Dot MCP Bridge (PDMB)`。
+
+它把 [uezo/dots-bridge](https://github.com/uezo/dots-bridge)（Python 版，v0.6.0）移植到 **Cloudflare Workers + Durable Objects (SQLite)** 上运行。
 不再需要自己的服务器、ngrok 隧道或常驻进程：一次 `wrangler deploy` 就得到一个公网 HTTPS 地址，dots 通过 MCP Events 与你的应用双向通信。
 
 > [!NOTE]
@@ -18,7 +20,7 @@
   - Anthropic Messages：`/v1/messages`（REST / SSE）、`/v1/messages/count_tokens`
   - Gemini API：`/v1beta/models/{model}:generateContent`、`:streamGenerateContent`（`?alt=sse` 或 JSON 数组）、`:countTokens`
 - **可靠投递**：Standard Webhooks 签名、回调挑战校验、指数退避重试（尊重 `Retry-After`）、30 秒租约、410 自动删除订阅。
-- **附件**（本移植新增，双向）：应用、模型 API 客户端和 Towery 都可以把文件交给 dots；dots 也可以在回复里附带文件（通过 ChatGPT Apps SDK 的 `openai/fileParams`）。文件存放在 Durable Object 的 SQLite 里，**保留 10 分钟**，用带签名的临时链接访问。详见[附件](#附件)。
+- **附件**（本移植新增，双向）：应用、模型 API 客户端和 Towery 都可以把文件交给 dots；dots 也可以在回复里附带文件（通过 ChatGPT Apps SDK 的 `openai/fileParams`）。文件存放在 Durable Object 的 SQLite 里，内容和文件名都经过**应用层加密**（AES-256-GCM，密钥为 `STORAGE_KEY`），**保留 10 分钟**，用带签名的临时链接访问。详见[附件](#附件)。
 
 ## 架构
 
@@ -81,8 +83,8 @@ npx wrangler deploy
 
    | 页面 | 地址 | 内容 |
    | --- | --- | --- |
-   | 概览 | `/admin` | 网桥状态和待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
-   | 连接 dots | `/admin/connect` | 填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**续期** / 全部续期或删除订阅，OAuth 授权数 |
+   | 概览 | `/admin` | MCP 服务状态：正常运行时间（从本次部署起算，部署时间来自 `version_metadata` 绑定）、部署以来处理的任务数（已回复 / 失败或超时 / 进行中）和平均耗时，以及待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
+   | 连接 dots | `/admin/connect` | 填写 dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**通知 dot 续期**（单个或全部，由 dot 用官方刷新机制续订）或删除订阅，开关**自动提醒续期**，OAuth 授权数 |
    | 地址与密钥 | `/admin/config` | 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`（保存后立即生效，无需重新部署）；查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY` |
    | 维护 | `/admin/maintenance` | 清理旧请求，撤销全部 OAuth 凭据和订阅 |
 
@@ -146,10 +148,11 @@ curl -s https://YOUR-WORKER/api/subscriptions -H "Authorization: Bearer $API_KEY
 
 - **频道名**：1–128 个字母、数字、下划线、点或连字符。
 - **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 dot 订阅的频道会返回 409 `no_subscription`。
-- **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限），到期前可以续订，订阅 ID 不变，排队的任务照常投递：
-  - dot 用同一个频道再订阅一次。上面的指令已经要求它在 `refreshBefore` 之前自己续订；
-  - 或者在管理页面“连接 dots”→“订阅”里点“续期”或“全部续期”，由网桥把到期时间改为现在起 7 天，不需要 dot 参与；
-  - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄。
+- **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限）。续订**只走官方的订阅刷新机制**：由 dot 在到期前用同一个频道再调用一次 `events/subscribe`，订阅 ID 不变，排队的任务照常投递。PDMB 不会单方面延长订阅。
+  - 上面的订阅指令已经要求 dot 在 `refreshBefore` 之前自己续订；
+  - 管理页面“连接 dots”→“订阅”里的“通知 dot 续期” / “全部通知 dot 续期”会给对应的 dot 发一条 `[PDMB] Subscription renewal needed` 提醒，请它马上续订。提醒是一条普通任务（在“最近运行”里显示为“续订提醒”），dot 续订后到期时间会更新；
+  - 在同一处**开启自动提醒续期**（默认关闭）：订阅剩余不到 1 天时，PDMB 自动给 dot 发上面的提醒，每次到期只发一次。每次有请求时检查一次；没有请求时，Durable Object 的定时器会在“最早到期时间减 1 天”时唤醒。日志里记为 `renewal_reminder_sent`；
+  - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄，并注明是否已提醒 dot。
 
   **已经过期的订阅不能续期**，过期后应用发消息会返回 409。这时把订阅指令再发给 dot 一次即可，过期前未完成的请求会被取消。
 - **接收 dot 主动发来的消息**：dot 用 `send_to_app` 发消息（需要你授权它这样做），应用按频道拉取：
@@ -368,6 +371,7 @@ curl -s https://YOUR-WORKER/api/messages/req_… -H "Authorization: Bearer $API_
 | 项目 | 限制 |
 | --- | --- |
 | 保留时间 | **10 分钟**（从存入起计），到期自动删除；所有下载链接也在此之前失效 |
+| 加密 | 应用层 AES-256-GCM，密钥为 `STORAGE_KEY`。每个 1 MiB 分块单独加密，IV 随机，并以“文件 ID + 分块序号”作为附加认证数据，分块无法被调换或挪到别的文件。文件名也加密；大小、类型和明文 SHA-256 不加密（用于配额和完整性校验）。更换 `STORAGE_KEY` 后，旧附件无法解密 |
 | 单个文件 | 20 MiB |
 | 每条消息 | 10 个附件 |
 | 总容量 | 1 GiB（超过时返回 507，等旧文件过期即可） |
@@ -423,7 +427,7 @@ curl -s https://YOUR-WORKER/api/messages/req_… -H "Authorization: Bearer $API_
 - **时间戳**精度为毫秒（上游为微秒），格式仍是 ISO 8601 UTC。
 - **密钥存放位置**：用管理页面生成时，三个密钥保存在 Durable Object 的 SQLite 中（与数据放在一起）。若希望加密密钥与数据分离，请改用 Worker Secret。
 - **计费提示**：等待中的 REST/SSE 请求和打开的 WebSocket 会让 Durable Object 保持活跃，按 DO 时长计费。长时间挂着的推送 WebSocket 请留意用量。
-- **附件**：上游只支持文本。这里新增了 `/api/files`、`/files/*` 签名链接，事件和 `get_message` 里的 `attachments` 字段，以及 `reply_to_app` / `send_to_app` 的 `attachments` 参数。附件保存在 SQLite 里，**不加密**，10 分钟后删除。
+- **附件**：上游只支持文本。这里新增了 `/api/files`、`/files/*` 签名链接，事件和 `get_message` 里的 `attachments` 字段，以及 `reply_to_app` / `send_to_app` 的 `attachments` 参数。附件保存在 SQLite 里，内容和文件名做应用层加密（AES-256-GCM），10 分钟后删除。
 
 ## 本地开发与测试
 

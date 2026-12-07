@@ -11,7 +11,8 @@ import type { DotsBridge } from "./bridge";
 import type { AccessToken } from "./oauth";
 import { BridgeError, isObject, json } from "./util";
 
-export const SERVER_INFO = { name: "dots-bridge", version: "0.6.0" };
+/** `name` stays "dots-bridge" for compatibility with upstream clients; `title` is the product name. */
+export const SERVER_INFO = { name: "dots-bridge", title: "Personal Dot MCP Bridge (PDMB)", version: "0.6.0" };
 const MODERN_VERSIONS = ["2026-07-28"];
 const HANDSHAKE_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const PV_KEY = "io.modelcontextprotocol/protocolVersion";
@@ -36,7 +37,7 @@ const HTTP_STATUS: Record<number, number> = {
 };
 
 export const INSTRUCTIONS =
-  "This bridge connects its owner's application to this dot. Subscribe to " +
+  "This bridge (Personal Dot MCP Bridge, PDMB) connects its owner's application to this dot. Subscribe to " +
   "app.message.created only when the owner asks. Each event contains a " +
   "request_id and application text. When the owner has requested replies " +
   "through this bridge, call reply_to_app with that request_id and your " +
@@ -58,6 +59,8 @@ export const INSTRUCTIONS =
   "Use reply_to_app for responses to application requests so they remain " +
   "correlated. Give each new proactive message a unique idempotency_key " +
   "and reuse that key when retrying the same message. " +
+  "Keep your subscription active by subscribing again with the same channel before its refreshBefore time; " +
+  "the bridge may send you a [PDMB] renewal reminder, which you answer by renewing and then replying. " +
   "Events and get_message may list attachments, each with a temporary download_url: " +
   "download them promptly (files are kept for 10 minutes) to read them. To send files " +
   "back, pass them in the attachments field of reply_to_app or send_to_app. " +
