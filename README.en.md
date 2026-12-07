@@ -84,12 +84,13 @@ Open `https://YOUR-WORKER/admin` **right after** deploying:
 
 1. The first visit shows the setup page; click **Generate keys and finish setup**. The Worker generates random `OWNER_KEY`, `API_KEY` and `STORAGE_KEY` values and stores them in the Durable Object.
 2. The page shows `OWNER_KEY` and `API_KEY` once; save them. `OWNER_KEY` is the password for the admin page and the OAuth consent page; `API_KEY` stays visible on the admin page later.
-3. From then on `/admin` asks for `OWNER_KEY`. The top right of the admin page switches between 中文 / English and links to the GitHub repository; the menu has four pages:
+3. From then on `/admin` asks for `OWNER_KEY`. The top right of the admin page switches between 中文 / English and links to the GitHub repository; the menu has five pages:
 
    | Page | Address | Contents |
    | --- | --- | --- |
    | Overview | `/admin` | MCP service status: healthy uptime (since the current deployment; the deploy time comes from the `version_metadata` binding), tasks handled since deploy (replied / failed or timed out / in progress) and their average time, plus to-dos. **Recent runs**: whether the latest task is fine (replied / in progress / delivery failed / timed out, …), the last 5 tasks with source, status, time taken, request and reply summaries, and "Show full content" for the complete request and Dots' reply; also average, longest and average first-progress times. This card **refreshes every 5 seconds** (expanded rows stay open), waiting times tick every second, and switching back to the tab refreshes it at once |
-   | Connect Dots | `/admin/connect` | Everything the Dots plugin registration asks for (MCP URL, Authorization URL, Token URL, …); **Model API endpoints**: the Base URL (with a copy button), full paths and key header for OpenAI Chat / Responses, Anthropic and Gemini; **Channels: how to listen** (the subscribe instruction plus send and receive examples, filled in with the channel name you type); each subscription's remaining time, **Ask Dots to renew** (one or all; Dots renews through the official refresh) or delete, the **automatic renewal reminders** switch, and the number of OAuth grants |
+   | Connect Dots | `/admin/connect` | Everything the Dots plugin registration asks for (MCP URL, Authorization URL, Token URL, …); **Model API endpoints**: the Base URL (with a copy button), full paths and key header for OpenAI Chat / Responses, Anthropic and Gemini; **Channels: how to listen** (the subscribe instruction plus send and receive examples, filled in with the channel name you type) |
+   | Subscriptions | `/admin/subscriptions` | Each subscription's channel, expiry and remaining time, **Ask Dots to renew** (one or all; Dots renew through the official refresh) or delete; the **automatic renewal reminders** switch; the number of OAuth grants |
    | URLs & keys | `/admin/config` | Set `PUBLIC_BASE_URL` and `REDIRECT_URI` (effective immediately, no redeploy); view / regenerate `API_KEY`, regenerate `OWNER_KEY` |
    | Maintenance | `/admin/maintenance` | Prune old requests; revoke all OAuth credentials and subscriptions |
 
@@ -155,7 +156,7 @@ A channel is the mailbox address between your app and Dots: messages your app se
 - **Sending**: put `"channel":"work"` in the `POST /api/messages` body; without it the channel is `default`. A channel Dots have not subscribed to returns 409 `no_subscription`.
 - **Lifetime and renewal**: a subscription lasts at most `SUBSCRIPTION_TTL_SECONDS` (7 days in `wrangler.jsonc`, also the maximum). Renewal **only uses the official subscription refresh**: before it expires, Dots call `events/subscribe` again with the same channel; the subscription ID stays the same and queued tasks are delivered as usual. PDMB never extends a subscription on its own.
   - The subscribe instruction above already asks Dots to renew before `refreshBefore`;
-  - "Ask Dots to renew" / "Ask Dots to renew all" under Connect Dots → Subscriptions sends Dots a `[PDMB] Subscription renewal needed` reminder asking them to renew now. The reminder is an ordinary task (shown as "Renewal reminder" under Recent runs); the expiry updates once Dots renew;
+  - "Ask Dots to renew" / "Ask Dots to renew all" on the Subscriptions page sends Dots a `[PDMB] Subscription renewal needed` reminder asking them to renew now. The reminder is an ordinary task (shown as "Renewal reminder" under Recent runs); the expiry updates once Dots renew;
   - In the same place you can turn on **automatic renewal reminders** (off by default): when a subscription has less than a day left, PDMB sends that reminder automatically, once per expiry. It checks after every request, and without traffic a Durable Object alarm wakes it at "earliest expiry minus one day". Logged as `renewal_reminder_sent`;
   - With less than a day left, the overview shows a warning and the subscription list marks it in yellow, noting whether Dots have been reminded.
 

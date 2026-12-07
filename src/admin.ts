@@ -489,7 +489,7 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
       const on = form.get("value") === "on";
       store.setMeta(AUTO_RENEW_KEY, on ? "1" : "0");
       return redirect(
-        "/admin/connect?ok=" +
+        "/admin/subscriptions?ok=" +
           encodeURIComponent(
             on
               ? L("已开启自动提醒续期：订阅快到期时会通知 Dots 自己续订。", "Automatic renewal reminders are on: Dots is told to renew when a subscription is about to expire.")
@@ -499,9 +499,9 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
     }
     case "/admin/renew": {
       // Never extends a subscription here: it asks the dot to renew through events/subscribe.
-      if (!ctx.bridge) return redirect("/admin/connect");
+      if (!ctx.bridge) return redirect("/admin/subscriptions");
       const id = form.get("id") ?? "";
-      if (!id) return redirect("/admin/connect");
+      if (!id) return redirect("/admin/subscriptions");
       const subs = store.subscriptions(ctx.bridge.ownerUserId).filter((s) => id === "all" || s.id === id);
       let sent = 0;
       const failed: string[] = [];
@@ -515,12 +515,12 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
       }
       if (!subs.length) {
         return redirect(
-          "/admin/connect?err=" +
+          "/admin/subscriptions?err=" +
             encodeURIComponent(L("没有有效订阅：已过期的订阅需要让 Dots 重新订阅。", "No active subscription: an expired one must be re-created by Dots.")),
         );
       }
       return redirect(
-        "/admin/connect?" +
+        "/admin/subscriptions?" +
           (failed.length
             ? "err=" + encodeURIComponent(L(`有 ${failed.length} 个提醒没发出去：`, `${failed.length} reminder(s) were not sent: `) + failed.join("; "))
             : "ok=" +
@@ -538,7 +538,7 @@ async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext)
         store.deleteSubscription(id, ctx.bridge.ownerUserId);
         ctx.bridge.notify();
       }
-      return redirect("/admin/connect?ok=" + encodeURIComponent(L("订阅已删除。", "Subscription deleted.")));
+      return redirect("/admin/subscriptions?ok=" + encodeURIComponent(L("订阅已删除。", "Subscription deleted.")));
     }
     default:
       return redirect("/admin");
@@ -770,11 +770,12 @@ function runsCard(runs: RecentRun[]): string {
 
 // ----- dashboard pages -----
 
-type PageId = "overview" | "connect" | "config" | "maintenance";
+type PageId = "overview" | "connect" | "subscriptions" | "config" | "maintenance";
 
 const PAGES: { id: PageId; path: string; label: () => string }[] = [
   { id: "overview", path: "/admin", label: () => L("概览", "Overview") },
   { id: "connect", path: "/admin/connect", label: () => L("连接 Dots", "Connect Dots") },
+  { id: "subscriptions", path: "/admin/subscriptions", label: () => L("订阅", "Subscriptions") },
   { id: "config", path: "/admin/config", label: () => L("地址与密钥", "URLs & keys") },
   { id: "maintenance", path: "/admin/maintenance", label: () => L("维护", "Maintenance") },
 ];
@@ -834,8 +835,8 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
       const reminded = ctx.bridge.remindedFor(s);
       todo.push(
         L(
-          `频道 ${s.channel} 的订阅将在 ${left}后到期${reminded ? "，已通知 Dots 续订，等它完成" : "，到“连接 Dots”页通知 Dots 续订"}`,
-          `The subscription for channel ${s.channel} expires in ${left}${reminded ? "; Dots has been asked to renew" : "; ask Dots to renew on Connect Dots"}`,
+          `频道 ${s.channel} 的订阅将在 ${left}后到期${reminded ? "，已通知 Dots 续订，等它完成" : "，到“订阅”页通知 Dots 续订"}`,
+          `The subscription for channel ${s.channel} expires in ${left}${reminded ? "; Dots has been asked to renew" : "; ask Dots to renew on the Subscriptions page"}`,
         ),
       );
     }
@@ -901,25 +902,21 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
 
   html += channelCard(base, settings, bridge ? (bridge.listSubscriptions() as { channel: string }[]).map((s) => s.channel) : []);
   html += endpointsCard(base, settings);
+  return html;
+}
 
-  html += `<div class="card"><h2>${L("订阅", "Subscriptions")}</h2>`;
-  if (!bridge) html += `<p class="muted">${L("完成配置后显示。", "Shown once configuration is complete.")}</p>`;
-  else {
-    const subs = ctx.store.subscriptions(bridge.ownerUserId);
-    const ttl = settings?.subscriptionTtlSeconds ?? 86400;
-    const auto = autoRenewOn(ctx.store);
-    html +=
-      `<div class="autorenew"><div><b>${L("自动提醒续期：", "Automatic renewal reminders: ")}</b><span class="badge ${auto ? "ok" : ""}">${auto ? L("已开启", "On") : L("已关闭", "Off")}</span>` +
-      `<div class="muted">${L(
-        `开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 Dots 发一条续订提醒（每次到期只发一次），由 Dots 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。`,
-        `When on, the MCP service sends Dots a renewal reminder once a subscription has less than ${esc(remaining(renewWindow(ttl)))} left (once per expiry), and Dots renews it itself through the official <code>events/subscribe</code> refresh. The MCP service never extends a subscription on its own.`,
-      )}</div></div>` +
-      `<form class="inline" method="post" action="/admin/autorenew"><input type="hidden" name="value" value="${auto ? "off" : "on"}">` +
-      `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? L("关闭自动提醒", "Turn reminders off") : L("开启自动提醒", "Turn reminders on")}</button></form></div>`;
-    if (!subs.length) {
+/** The Dots' subscriptions: remaining time, renewal reminders and deletion. */
+function subscriptionsPage(ctx: AdminContext): string {
+  const { settings, bridge } = ctx;
+  let html = `<div class="card"><h2>${L("订阅", "Subscriptions")}</h2>`;
+  if (!bridge) return html + `<p class="muted">${L("完成配置后显示。", "Shown once configuration is complete.")}</p></div>`;
+  const subs = ctx.store.subscriptions(bridge.ownerUserId);
+  const ttl = settings?.subscriptionTtlSeconds ?? 86400;
+  const auto = autoRenewOn(ctx.store);
+  if (!subs.length) {
       html += `<p class="muted">${L(
-        "暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 Dots。订阅过期后也需要这样重新订阅。",
-        "No active subscription. After connecting the plugin, send Dots step 1 of the channel guide above; do the same again after a subscription expires.",
+        "暂无有效订阅。连接插件后，把“连接 Dots”页“频道使用说明”第 1 步的话发给 Dots。订阅过期后也需要这样重新订阅。",
+        "No active subscription. After connecting the plugin, send Dots step 1 of the channel guide on the Connect Dots page; do the same again after a subscription expires.",
       )}</p>`;
     } else {
       html += `<table><tr><th>${L("ID / 频道", "ID / channel")}</th><td>${L("到期", "Expires")}</td></tr>`;
@@ -944,11 +941,19 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
           `续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 Dots 发一条续订提醒，Dots 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 Dots 重新订阅。`,
           `Renewal uses the official subscription refresh: the button sends Dots a renewal reminder, Dots subscribes to the same channel again with <code>events/subscribe</code>, and the expiry moves to at most ${esc(remaining(ttl))} from then (<code>SUBSCRIPTION_TTL_SECONDS</code>). The MCP service never extends a subscription on its own. Reminders appear under Recent runs on the overview; an expired subscription cannot be renewed and must be re-created by Dots.`,
         )}</p>`;
-    }
-    const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
-    html += `<p class="muted">${L(`有效的 OAuth 授权：${grants} 个。当前时间：`, `Active OAuth grants: ${grants}. Current time: `)}${timeTag(now())}</p>`;
   }
-  return html + `</div>`;
+  const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
+  html += `<p class="muted">${L(`有效的 OAuth 授权：${grants} 个。当前时间：`, `Active OAuth grants: ${grants}. Current time: `)}${timeTag(now())}</p></div>`;
+  html +=
+    `<div class="card"><h2>${L("自动提醒续期", "Automatic renewal reminders")}</h2>` +
+    `<div class="autorenew"><div><b>${L("当前：", "Now: ")}</b><span class="badge ${auto ? "ok" : ""}">${auto ? L("已开启", "On") : L("已关闭", "Off")}</span>` +
+    `<div class="muted">${L(
+      `开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 Dots 发一条续订提醒（每次到期只发一次），由 Dots 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。`,
+      `When on, the MCP service sends Dots a renewal reminder once a subscription has less than ${esc(remaining(renewWindow(ttl)))} left (once per expiry), and Dots renews it itself through the official <code>events/subscribe</code> refresh. The MCP service never extends a subscription on its own.`,
+    )}</div></div>` +
+    `<form class="inline" method="post" action="/admin/autorenew"><input type="hidden" name="value" value="${auto ? "off" : "on"}">` +
+    `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? L("关闭自动提醒", "Turn reminders off") : L("开启自动提醒", "Turn reminders on")}</button></form></div></div>`;
+  return html;
 }
 
 /** Warn when less than a day (or a quarter of the lifetime, for short lifetimes) is left. */
@@ -1004,8 +1009,8 @@ function channelCard(base: string, settings: Settings | null, subscribed: string
       "1–128 letters, digits, underscores, dots or hyphens, e.g. <code>default</code>, <code>work</code>, <code>towery.ceo</code>.",
     )}</li>` +
     `<li><b>${L("有效期与续订：", "Lifetime and renewal: ")}</b>${L(
-      `订阅最长 ${esc(remaining(ttl))}。到期前可以续订：Dots 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 Dots 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 Dots。续订都由 Dots 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 Dots。`,
-      `A subscription lasts at most ${esc(remaining(ttl))}. Renew it before then: Dots subscribes to the same channel again (step 1 already asks it to do so before <code>refreshBefore</code>), or use "Ask Dots to renew" under Subscriptions below, or turn on automatic renewal reminders. Renewal is always done by Dots through the official refresh. The overview warns when one is about to expire; an expired subscription cannot be renewed, so send step 1 to Dots again.`,
+      `订阅最长 ${esc(remaining(ttl))}。到期前可以续订：Dots 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在“订阅”页点“通知 Dots 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 Dots。续订都由 Dots 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 Dots。`,
+      `A subscription lasts at most ${esc(remaining(ttl))}. Renew it before then: Dots subscribes to the same channel again (step 1 already asks it to do so before <code>refreshBefore</code>), or use "Ask Dots to renew" on the Subscriptions page, or turn on automatic renewal reminders. Renewal is always done by Dots through the official refresh. The overview warns when one is about to expire; an expired subscription cannot be renewed, so send step 1 to Dots again.`,
     )}</li>` +
     `<li><b>${L("没人订阅的频道：", "Channels nobody listens on: ")}</b>${L(
       "发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。",
@@ -1173,7 +1178,9 @@ function dashboardPage(path: string, url: URL, ctx: AdminContext, stored: Stored
       ? overviewPage(url, ctx, stored)
       : entry.id === "connect"
         ? connectPage(url, ctx, stored)
-        : entry.id === "config"
+        : entry.id === "subscriptions"
+          ? subscriptionsPage(ctx)
+          : entry.id === "config"
           ? configPage(url, ctx, stored)
           : maintenancePage(ctx);
   return page(`${entry.label()} · PDMB`, layout(entry.id, url, body));

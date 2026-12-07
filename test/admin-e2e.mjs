@@ -66,7 +66,7 @@ const login = cookieOf(res);
 check("login sets a session cookie", res.status === 303 && login.startsWith("dots_admin="));
 res = await fetch(BASE + "/admin", { headers: { cookie: login } });
 html = await res.text();
-check("overview page has the menu", ["/admin/connect", "/admin/config", "/admin/maintenance"].every((p) => html.includes(`href="${p}"`)) && /class="active"[^>]*>概览/.test(html), html.slice(0, 800));
+check("overview page has the menu", ["/admin/connect", "/admin/subscriptions", "/admin/config", "/admin/maintenance"].every((p) => html.includes(`href="${p}"`)) && /class="active"[^>]*>概览/.test(html), html.slice(0, 800));
 html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
 check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 Dots/.test(html), html);
 check(
@@ -89,12 +89,17 @@ check(
 );
 const signIn = await (await fetch(BASE + "/admin", { headers: { "accept-language": "en-US,en;q=0.9" } })).text();
 check("Accept-Language picks English on the sign-in page", signIn.includes("Sign in") && signIn.includes("Owner key (OWNER_KEY)"));
-html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
+const subsHtml = await (await fetch(BASE + "/admin/subscriptions", { headers: { cookie: login } })).text();
 check(
-  "connect page times are browser-local <time> tags, without a time zone footer",
-  /当前时间：<time datetime="[^"]+Z">/.test(html) && !html.includes("按浏览器所在时区显示"),
-  html.slice(html.indexOf("当前时间"), html.indexOf("当前时间") + 120),
+  "subscriptions page: own menu entry, reminder switch, browser-local times",
+  /class="active"[^>]*>订阅</.test(subsHtml) &&
+    subsHtml.includes('action="/admin/autorenew"') &&
+    /当前时间：<time datetime="[^"]+Z">/.test(subsHtml) &&
+    !subsHtml.includes("按浏览器所在时区显示"),
+  subsHtml.slice(subsHtml.indexOf("<h2>订阅"), subsHtml.indexOf("<h2>订阅") + 400),
 );
+html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
+check("connect page no longer holds the subscriptions", !html.includes('action="/admin/autorenew"') && !html.includes("<h2>订阅</h2>"));
 check(
   "connect page explains channels with a ready-to-paste subscribe prompt",
   html.includes("频道（channel）使用说明") &&
@@ -169,12 +174,12 @@ check(
   statusSection.slice(0, 1200),
 );
 let noBridgeWord = true;
-for (const p of ["/admin", "/admin/connect", "/admin/config", "/admin/maintenance"]) {
+for (const p of ["/admin", "/admin/connect", "/admin/subscriptions", "/admin/config", "/admin/maintenance"]) {
   if ((await (await fetch(BASE + p, { headers: { cookie: again } })).text()).includes("网桥")) noBridgeWord = false;
 }
 check("no page calls it 网桥", noBridgeWord);
 let singularDot = "";
-for (const p of ["/admin", "/admin/connect", "/admin/config", "/admin/maintenance"]) {
+for (const p of ["/admin", "/admin/connect", "/admin/subscriptions", "/admin/config", "/admin/maintenance"]) {
   for (const l of ["zh", "en"]) {
     const page = await (await fetch(BASE + p, { headers: { cookie: `${again}; pdmb_lang=${l}` } })).text();
     const prose = page.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<textarea[\s\S]*?<\/textarea>/g, "");

@@ -84,12 +84,12 @@ npx wrangler deploy
 
 1. 首次访问显示“初始化”页面，点击 **生成密钥并完成初始化**。Worker 会随机生成 `OWNER_KEY`、`API_KEY`、`STORAGE_KEY` 并保存在 Durable Object 中。
 2. 页面会显示一次 `OWNER_KEY` 和 `API_KEY`，请保存好。`OWNER_KEY` 是登录管理页面和 OAuth 同意页的密码；`API_KEY` 之后也能在管理页面查看。
-3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面右上角可以切换中文 / English，并有指向 GitHub 仓库的链接；顶部的菜单分为四页：
+3. 之后访问 `/admin` 需用 `OWNER_KEY` 登录。管理页面右上角可以切换中文 / English，并有指向 GitHub 仓库的链接；顶部的菜单分为五页：
 
    | 页面 | 地址 | 内容 |
    | --- | --- | --- |
    | 概览 | `/admin` | MCP 服务状态：正常运行时间（从本次部署起算，部署时间来自 `version_metadata` 绑定）、部署以来处理的任务数（已回复 / 失败或超时 / 进行中）和平均耗时，以及待办事项；**最近运行**：最近一次任务是否正常（已回复 / 处理中 / 投递失败 / 超时等），最近 5 次任务的来源、状态、耗时、请求摘要和回复摘要，点“展开完整内容”可看完整的请求和 Dots 的回复；以及平均耗时、最长耗时、平均首次进度时间。这一块**每 5 秒自动刷新**（已展开的行保持展开），等待中的任务耗时每秒更新，切回标签页时会立即刷新 |
-   | 连接 Dots | `/admin/connect` | 填写 Dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换）；查看订阅的剩余时间，**通知 Dots 续期**（单个或全部，由 Dots 用官方刷新机制续订）或删除订阅，开关**自动提醒续期**，OAuth 授权数 |
+   | 连接 Dots | `/admin/connect` | 填写 Dots 插件所需的全部地址（MCP URL、Authorization URL、Token URL 等）；**模型 API 兼容接口**：OpenAI Chat / Responses、Anthropic、Gemini 各自的 Base URL（可一键复制）、完整路径和密钥传法；**频道使用说明**（订阅指令、发送和接收示例，输入频道名自动替换） |
    | 地址与密钥 | `/admin/config` | 设置 `PUBLIC_BASE_URL` 和 `REDIRECT_URI`（保存后立即生效，无需重新部署）；查看 / 重新生成 `API_KEY`，重新生成 `OWNER_KEY` |
    | 维护 | `/admin/maintenance` | 清理旧请求，撤销全部 OAuth 凭据和订阅 |
 
@@ -155,7 +155,7 @@ curl -s https://YOUR-WORKER/api/subscriptions -H "Authorization: Bearer $API_KEY
 - **发送**：`POST /api/messages` 的 body 里带 `"channel":"work"`；不写就是 `default`。没有 Dots 订阅的频道会返回 409 `no_subscription`。
 - **有效期与续订**：订阅最长 `SUBSCRIPTION_TTL_SECONDS`（`wrangler.jsonc` 里设为 7 天，这也是上限）。续订**只走官方的订阅刷新机制**：由 Dots 在到期前用同一个频道再调用一次 `events/subscribe`，订阅 ID 不变，排队的任务照常投递。PDMB 不会单方面延长订阅。
   - 上面的订阅指令已经要求 Dots 在 `refreshBefore` 之前自己续订；
-  - 管理页面“连接 Dots”→“订阅”里的“通知 Dots 续期” / “全部通知 Dots 续期”会给对应的 Dots 发一条 `[PDMB] Subscription renewal needed` 提醒，请它马上续订。提醒是一条普通任务（在“最近运行”里显示为“续订提醒”），Dots 续订后到期时间会更新；
+  - 管理页面“订阅”页的“通知 Dots 续期” / “全部通知 Dots 续期”会给对应的 Dots 发一条 `[PDMB] Subscription renewal needed` 提醒，请它马上续订。提醒是一条普通任务（在“最近运行”里显示为“续订提醒”），Dots 续订后到期时间会更新；
   - 在同一处**开启自动提醒续期**（默认关闭）：订阅剩余不到 1 天时，PDMB 自动给 Dots 发上面的提醒，每次到期只发一次。每次有请求时检查一次；没有请求时，Durable Object 的定时器会在“最早到期时间减 1 天”时唤醒。日志里记为 `renewal_reminder_sent`；
   - 剩余不到 1 天时，概览页会提醒，订阅列表里也会标黄，并注明是否已提醒 Dots。
 

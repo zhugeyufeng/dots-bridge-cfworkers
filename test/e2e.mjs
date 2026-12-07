@@ -753,8 +753,8 @@ async function main() {
   const adminCookie = ((await adminPost("/admin/login", { owner_key: OWNER_KEY })).headers.get("set-cookie") ?? "").split(";")[0];
   let adminHtml = await (await fetch(BASE + "/admin", { headers: { cookie: adminCookie } })).text();
   check("overview warns about the expiring subscription", /频道 default 的订阅将在 \d+ 分后到期/.test(adminHtml), adminHtml.slice(adminHtml.indexOf("<h2>状态"), adminHtml.indexOf("<h2>状态") + 600));
-  adminHtml = await (await fetch(BASE + "/admin/connect", { headers: { cookie: adminCookie } })).text();
-  check("connect page marks it as expiring soon", /badge warn">剩余 \d+ 分/.test(adminHtml) && adminHtml.includes('action="/admin/renew"'));
+  adminHtml = await (await fetch(BASE + "/admin/subscriptions", { headers: { cookie: adminCookie } })).text();
+  check("subscriptions page marks it as expiring soon", /badge warn">剩余 \d+ 分/.test(adminHtml) && adminHtml.includes('action="/admin/renew"'));
   // "通知 dot 续期": the bridge only reminds; the dot renews through events/subscribe.
   const expiresIn = async () => Date.parse((await api("GET", "/api/subscriptions")).data?.subscriptions?.[0]?.expires_at) - Date.now();
   const remindersBefore = receivedTexts.filter((t) => t.startsWith("[PDMB] Subscription renewal needed")).length;
@@ -775,8 +775,8 @@ async function main() {
     rpc("events/subscribe", { name: "app.message.created", arguments: {}, delivery: { mode: "webhook", url: HOOK_URL, secret: SECRET }, ttlMs: 60000 });
   let toggle = await adminPost("/admin/autorenew", { value: "on" }, adminCookie);
   check("automatic reminders switched on", toggle.status === 303 && (toggle.headers.get("location") ?? "").includes("ok="), toggle.headers.get("location"));
-  adminHtml = await (await fetch(BASE + "/admin/connect", { headers: { cookie: adminCookie } })).text();
-  check("connect page shows automatic reminders on", adminHtml.includes(">已开启<") && adminHtml.includes("关闭自动提醒"));
+  adminHtml = await (await fetch(BASE + "/admin/subscriptions", { headers: { cookie: adminCookie } })).text();
+  check("subscriptions page shows automatic reminders on", adminHtml.includes(">已开启<") && adminHtml.includes("关闭自动提醒"));
   await shorten();
   const autoRenewed = await waitFor(async () => ((await expiresIn()) > 6.9 * 86400 * 1000 ? true : null));
   check("an automatic reminder makes the dot renew", !!autoRenewed);
