@@ -68,7 +68,28 @@ res = await fetch(BASE + "/admin", { headers: { cookie: login } });
 html = await res.text();
 check("overview page has the menu", ["/admin/connect", "/admin/config", "/admin/maintenance"].every((p) => html.includes(`href="${p}"`)) && /class="active"[^>]*>概览/.test(html), html.slice(0, 800));
 html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
-check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 dots/.test(html), html);
+check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 Dots/.test(html), html);
+check(
+  "header links to GitHub and offers 中文 / English",
+  html.includes('href="https://github.com/zhugeyufeng/dots-bridge-cfworkers"') && html.includes('href="/admin/connect?lang=en"') && html.includes('href="/admin/connect?lang=zh"'),
+);
+res = await fetch(BASE + "/admin/connect?lang=en", { redirect: "manual", headers: { cookie: login } });
+const langCookie = (res.headers.get("set-cookie") ?? "").split(";")[0];
+check("?lang=en remembers English and drops the parameter", res.status === 303 && res.headers.get("location") === "/admin/connect" && langCookie === "pdmb_lang=en");
+html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: `${login}; ${langCookie}` } })).text();
+check(
+  "English pages: menu, headings and buttons",
+  html.includes('<html lang="en">') &&
+    html.includes(">Connect Dots<") &&
+    html.includes("Model API endpoints") &&
+    html.includes("Channels: how to listen") &&
+    // No Chinese left except the "中文" switch (the page script holds both languages' units).
+    !/[一-鿿]/.test(html.replace(/<script[\s\S]*?<\/script>/g, "").replace(/中文/g, "")),
+  (html.replace(/<script[\s\S]*?<\/script>/g, "").match(/[一-鿿][^<]{0,40}/g) ?? []).slice(0, 8).join(" | "),
+);
+const signIn = await (await fetch(BASE + "/admin", { headers: { "accept-language": "en-US,en;q=0.9" } })).text();
+check("Accept-Language picks English on the sign-in page", signIn.includes("Sign in") && signIn.includes("Owner key (OWNER_KEY)"));
+html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } })).text();
 check(
   "connect page times are browser-local <time> tags, without a time zone footer",
   /当前时间：<time datetime="[^"]+Z">/.test(html) && !html.includes("按浏览器所在时区显示"),
@@ -137,7 +158,7 @@ check("five recent runs listed", rows === 5, runsSection.slice(0, 800));
 check("run status and duration stats shown", /最近一次任务/.test(runsSection) && /平均耗时/.test(runsSection) && /\d+(\.\d)? 秒/.test(runsSection), runsSection.slice(0, 800));
 check(
   "replies shown: summary line and full text",
-  (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">dots 的回复<\/div><pre class="full">/g) ?? []).length === 5,
+  (runsSection.match(/<div class="reply">↳ /g) ?? []).length === 5 && (runsSection.match(/<div class="full-label">Dot 的回复<\/div><pre class="full">/g) ?? []).length === 5,
   runsSection.slice(0, 1500),
 );
 const statusSection = html.slice(html.indexOf("<h2>状态</h2>"), html.indexOf('<div class="card" id="runs"'));

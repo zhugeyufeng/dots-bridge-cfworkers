@@ -3,6 +3,8 @@
   "name": "dots-bridge",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-25",
+  // AsyncLocalStorage keeps each admin request's display language across awaits.
+  "compatibility_flags": ["nodejs_als"],
   "observability": { "enabled": true },
 
   "durable_objects": {

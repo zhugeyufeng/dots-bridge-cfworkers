@@ -4,8 +4,14 @@
  *
  * Keys generated here are stored in the Durable Object's SQLite database. Values set
  * as Worker secrets/vars always take precedence and are shown read-only.
+ *
+ * Every page is available in Chinese and English: ?lang=zh|en switches and remembers the
+ * choice in a cookie; without one the browser's Accept-Language decides (Chinese by default).
+ * The language travels with the request in AsyncLocalStorage, so concurrent requests in the
+ * Durable Object never render in each other's language.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { DotsBridge } from "./bridge";
 import {
   ConfigError,
@@ -22,7 +28,9 @@ import { AUTO_RENEW_KEY, type RecentRun, renewWindow, type Store } from "./store
 import { BridgeError, bytesToB64, iso8601, now, safeEqual, sha256Hex, tokenUrlsafe } from "./util";
 
 const COOKIE = "dots_admin";
+const LANG_COOKIE = "pdmb_lang";
 const SESSION_TTL = 12 * 3600;
+export const REPO_URL = "https://github.com/zhugeyufeng/dots-bridge-cfworkers";
 
 export interface AdminContext {
   env: Env;
@@ -32,6 +40,32 @@ export interface AdminContext {
   configError: string | null;
   refresh: () => { settings: Settings | null; bridge: DotsBridge | null; configError: string | null };
   revokeAll: (request: Request) => void;
+}
+
+// ----- language -----
+
+type Lang = "zh" | "en";
+const langContext = new AsyncLocalStorage<Lang>();
+const lang = (): Lang => langContext.getStore() ?? "zh";
+/** Pick the Chinese or English text for the current request. */
+const L = (zh: string, en: string): string => (lang() === "en" ? en : zh);
+
+function cookieOf(request: Request, name: string): string {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === name) return v.join("=");
+  }
+  return "";
+}
+
+function chooseLang(request: Request, url: URL): Lang {
+  const asked = url.searchParams.get("lang");
+  if (asked === "zh" || asked === "en") return asked;
+  const saved = cookieOf(request, LANG_COOKIE);
+  if (saved === "zh" || saved === "en") return saved;
+  const accept = (request.headers.get("accept-language") ?? "").toLowerCase();
+  const first = accept.split(",")[0]?.trim() ?? "";
+  return first.startsWith("en") ? "en" : "zh";
 }
 
 function esc(value: unknown): string {
@@ -54,7 +88,7 @@ const STYLE = `
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px;flex-wrap:wrap}
 h1{font-size:22px;margin:0}h2{font-size:17px;margin:0 0 12px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px;margin-bottom:16px}
 .muted{color:var(--muted);font-size:13px}
@@ -90,6 +124,10 @@ nav{display:flex;gap:4px;flex:1;overflow-x:auto;-webkit-overflow-scrolling:touch
 nav a{padding:6px 12px;border-radius:7px;color:var(--muted);text-decoration:none;white-space:nowrap;font-size:14px}
 nav a:hover{background:var(--code);color:var(--text)}
 nav a.active{background:var(--accent);color:var(--accent-text)}
+.tools{display:flex;align-items:center;gap:10px;font-size:13px}
+.tools a{color:var(--muted);text-decoration:none;white-space:nowrap}.tools a:hover{color:var(--text)}
+.tools a.current{color:var(--text);font-weight:600}
+.lang a+a::before{content:"/";color:var(--border);margin:0 6px}
 button.small{padding:5px 10px;font-size:13px}
 .card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .live{font-size:12px;color:var(--muted)}.live::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px}
@@ -101,7 +139,6 @@ a{color:var(--accent)}
 .full-label{font-size:12px;color:var(--muted);margin-top:8px}
 pre.full{white-space:pre-wrap;word-break:break-word;background:var(--code);color:var(--text);padding:8px 10px;border-radius:6px;
 max-height:360px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;margin:4px 0 0}
-.endpoints td{word-break:break-all}.endpoints th{width:26%}
 .secret.block{align-items:flex-start}
 .secret textarea{flex:1;min-width:0;resize:vertical;padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--bg);
 color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
@@ -110,8 +147,25 @@ ul.steps{padding-left:20px;margin:8px 0}ul.steps li{margin:4px 0}
 #channel_error{color:var(--danger)}
 .autorenew{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;margin-bottom:12px;
 border:1px solid var(--border);border-radius:8px;background:var(--bg)}
-.autorenew>div{flex:1;min-width:220px}@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
+.autorenew>div{flex:1;min-width:220px}
+footer.foot{margin-top:28px;text-align:center}
+@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
+
+/** Texts the page script needs, per language. */
+function scriptTexts(): Record<string, string> {
+  return {
+    lang: lang(),
+    locale: L("zh-CN", "en-US"),
+    refreshing: L("每 5 秒自动刷新 · 更新于 ", "Refreshes every 5 s · updated "),
+    refreshFailed: L("自动刷新失败，可能需要重新登录", "Auto refresh failed; you may need to sign in again"),
+    channelInvalid: L("频道名只能包含字母、数字、下划线、点或连字符（1–128 个）。", "Use 1–128 letters, digits, underscores, dots or hyphens."),
+    show: L("显示", "Show"),
+    hide: L("隐藏", "Hide"),
+    copy: L("复制", "Copy"),
+    copied: L("已复制", "Copied"),
+  };
+}
 
 const SCRIPT = `
 // Every time on the page is shown in the browser's time zone (the server sends UTC),
@@ -125,16 +179,18 @@ function localTimes(root) {
   for (const t of root.querySelectorAll("time[datetime]")) {
     const d = new Date(t.getAttribute("datetime"));
     if (isNaN(d)) continue;
-    t.textContent = d.toLocaleString("zh-CN", { hour12: false }) + " " + zoneAbbr(d);
-    t.title = d.toLocaleString("zh-CN", { hour12: false, timeZoneName: "long" });
+    t.textContent = d.toLocaleString(T.locale, { hour12: false }) + " " + zoneAbbr(d);
+    t.title = d.toLocaleString(T.locale, { hour12: false, timeZoneName: "long" });
   }
 }
 localTimes(document);
 // Same format as the server's duration()
 function duration(s) {
-  if (s < 60) return s.toFixed(1) + " 秒";
+  const en = T.lang === "en";
+  if (s < 60) return s.toFixed(1) + (en ? " s" : " 秒");
   const m = Math.floor(s / 60), r = Math.round(s % 60);
-  return m < 60 ? m + " 分 " + String(r).padStart(2, "0") + " 秒" : Math.floor(m / 60) + " 小时 " + (m % 60) + " 分";
+  if (m < 60) return en ? m + " min " + String(r).padStart(2, "0") + " s" : m + " 分 " + String(r).padStart(2, "0") + " 秒";
+  return en ? Math.floor(m / 60) + " h " + (m % 60) + " min" : Math.floor(m / 60) + " 小时 " + (m % 60) + " 分";
 }
 // Live runs card: waiting times tick every second; the card reloads every 5 seconds.
 let skew = 0;
@@ -165,9 +221,9 @@ async function refreshRuns() {
     card.replaceWith(next);
     syncClock();
     const stamp = document.getElementById("runs-live");
-    if (stamp) stamp.textContent = "每 5 秒自动刷新 · 更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false }) + " " + zoneAbbr(new Date());
+    if (stamp) stamp.textContent = T.refreshing + new Date().toLocaleTimeString(T.locale, { hour12: false }) + " " + zoneAbbr(new Date());
   } catch {
-    if (live) { live.classList.add("stale"); live.textContent = "自动刷新失败，可能需要重新登录"; }
+    if (live) { live.classList.add("stale"); live.textContent = T.refreshFailed; }
   }
 }
 setInterval(refreshRuns, 5000);
@@ -178,7 +234,7 @@ if (channelInput) {
     const value = channelInput.value.trim();
     const ok = /^[\\p{L}\\p{N}_.-]{1,128}$/u.test(value);
     const error = document.getElementById("channel_error");
-    if (error) error.textContent = ok ? "" : "频道名只能包含字母、数字、下划线、点或连字符（1–128 个）。";
+    if (error) error.textContent = ok ? "" : T.channelInvalid;
     for (const el of document.querySelectorAll("[data-template]")) el.value = el.dataset.template.split("__CHANNEL__").join(ok ? value : "default");
   });
 }
@@ -196,28 +252,31 @@ document.addEventListener("click", async (e) => {
   if (!input) return;
   if (t.dataset.reveal) {
     input.type = input.type === "password" ? "text" : "password";
-    t.textContent = input.type === "password" ? "显示" : "隐藏";
+    t.textContent = input.type === "password" ? T.show : T.hide;
   } else {
-    try { await navigator.clipboard.writeText(input.value); t.textContent = "已复制"; }
+    try { await navigator.clipboard.writeText(input.value); t.textContent = T.copied; }
     catch { input.type = "text"; input.select(); }
-    setTimeout(() => (t.textContent = "复制"), 1500);
+    setTimeout(() => (t.textContent = T.copy), 1500);
   }
 });
 `;
 
 function page(title: string, body: string, init: ResponseInit & { headers?: Record<string, string> } = {}): Response {
   const nonce = tokenUrlsafe(16);
+  // JSON inside a script: escape "<" so no text can close the tag.
+  const texts = JSON.stringify(scriptTexts()).replace(/</g, "\\u003c");
   const html =
-    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
+    `<!doctype html><html lang="${L("zh-CN", "en")}"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>` +
     `<style nonce="${nonce}">${STYLE}</style></head><body><main>${body}</main>` +
-    `<script nonce="${nonce}">${SCRIPT}</script></body></html>`;
+    `<script nonce="${nonce}">const T = ${texts};${SCRIPT}</script></body></html>`;
   return new Response(html, {
     status: init.status ?? 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "Referrer-Policy": "same-origin",
+      "Content-Language": L("zh-CN", "en"),
       "Content-Security-Policy":
         `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; ` +
         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
@@ -229,13 +288,13 @@ function page(title: string, body: string, init: ResponseInit & { headers?: Reco
 function secretField(id: string, value: string, visible = false): string {
   return (
     `<div class="secret"><input id="${id}" type="${visible ? "text" : "password"}" value="${esc(value)}" readonly>` +
-    `<button type="button" class="secondary" data-reveal="${id}">${visible ? "隐藏" : "显示"}</button>` +
-    `<button type="button" class="secondary" data-copy="${id}">复制</button></div>`
+    `<button type="button" class="secondary" data-reveal="${id}">${visible ? L("隐藏", "Hide") : L("显示", "Show")}</button>` +
+    `<button type="button" class="secondary" data-copy="${id}">${L("复制", "Copy")}</button></div>`
   );
 }
 
 function copyField(id: string, value: string): string {
-  return `<div class="secret"><input id="${id}" type="text" value="${esc(value)}" readonly><button type="button" class="secondary" data-copy="${id}">复制</button></div>`;
+  return `<div class="secret"><input id="${id}" type="text" value="${esc(value)}" readonly><button type="button" class="secondary" data-copy="${id}">${L("复制", "Copy")}</button></div>`;
 }
 
 function redirect(location: string, headers: Record<string, string> = {}): Response {
@@ -243,18 +302,31 @@ function redirect(location: string, headers: Record<string, string> = {}): Respo
 }
 
 function sourceBadge(source: "secret" | "admin" | "none"): string {
-  return `<span class="badge">${source === "secret" ? "Worker Secret / 变量" : source === "admin" ? "管理页面" : "未设置"}</span>`;
+  return `<span class="badge">${source === "secret" ? L("Worker Secret / 变量", "Worker secret / var") : source === "admin" ? L("管理页面", "Admin page") : L("未设置", "Not set")}</span>`;
+}
+
+/** 中文 / English switch for the current page, plus the GitHub link. */
+function tools(url: URL): string {
+  const path = url.pathname;
+  const link = (code: Lang, label: string) =>
+    `<a href="${esc(path)}?lang=${code}"${lang() === code ? ` class="current" aria-current="true"` : ""} hreflang="${code === "zh" ? "zh-CN" : "en"}">${label}</a>`;
+  return (
+    `<span class="lang">${link("zh", "中文")}${link("en", "English")}</span>` +
+    `<a href="${REPO_URL}" target="_blank" rel="noopener noreferrer" title="${esc(REPO_URL)}">GitHub</a>`
+  );
+}
+
+/** Product line and repository link at the bottom of the sign-in and setup pages. */
+function foot(): string {
+  return (
+    `<footer class="foot muted">Personal Dot MCP Bridge（${L("个人 Dot 消息桥接工具", "PDMB")}）· ` +
+    `<a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${esc(REPO_URL.replace(/^https:\/\//, ""))}</a></footer>`
+  );
 }
 
 // ----- sessions -----
 
-function cookieValue(request: Request): string {
-  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const [k, ...v] = part.trim().split("=");
-    if (k === COOKIE) return v.join("=");
-  }
-  return "";
-}
+const cookieValue = (request: Request): string => cookieOf(request, COOKIE);
 
 async function sessionValid(store: Store, request: Request): Promise<boolean> {
   const token = cookieValue(request);
@@ -286,7 +358,22 @@ async function readForm(request: Request): Promise<URLSearchParams | null> {
 
 // ----- handler -----
 
-export async function handleAdmin(request: Request, url: URL, ctx: AdminContext): Promise<Response> {
+export function handleAdmin(request: Request, url: URL, ctx: AdminContext): Promise<Response> {
+  const chosen = chooseLang(request, url);
+  const asked = url.searchParams.get("lang");
+  if (request.method === "GET" && (asked === "zh" || asked === "en")) {
+    // Remember the choice and drop ?lang from the address.
+    const secure = url.protocol === "https:" ? "; Secure" : "";
+    const clean = new URL(url);
+    clean.searchParams.delete("lang");
+    return Promise.resolve(
+      redirect(clean.pathname + clean.search, { "Set-Cookie": `${LANG_COOKIE}=${asked}; Max-Age=31536000; Path=/admin; SameSite=Lax${secure}` }),
+    );
+  }
+  return langContext.run(chosen, () => handleAdminRequest(request, url, ctx));
+}
+
+async function handleAdminRequest(request: Request, url: URL, ctx: AdminContext): Promise<Response> {
   const { env, store } = ctx;
   const stored = store.storedConfig() as StoredConfig;
   const path = url.pathname.replace(/\/+$/, "") || "/admin";
@@ -296,7 +383,9 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
 
   if (method === "POST") {
     const origin = request.headers.get("origin");
-    if (origin !== url.origin) return page("请求被拒绝", `<div class="notice err">请求来源无效。</div>`, { status: 403 });
+    if (origin !== url.origin) {
+      return page(L("请求被拒绝", "Request refused"), `<div class="notice err">${L("请求来源无效。", "The request's origin is not allowed.")}</div>`, { status: 403 });
+    }
   } else if (method !== "GET") {
     return new Response("Method Not Allowed", { status: 405 });
   }
@@ -304,7 +393,7 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
   // First run: nobody owns this bridge yet. The first visitor generates the keys.
   if (unclaimed) {
     if (path === "/admin/setup" && method === "POST") return setup(request, ctx);
-    return page("初始化 PDMB", setupPage(missingKeys(env, stored)));
+    return page(L("初始化 PDMB", "Set up PDMB"), setupPage(url, missingKeys(env, stored)));
   }
 
   if (path === "/admin/login" && method === "POST") {
@@ -312,12 +401,12 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
     if (form && (await safeEqual(form.get("owner_key") ?? "", ownerKey))) {
       return redirect("/admin", { "Set-Cookie": await newSession(store, request) });
     }
-    return page("登录", loginPage("所有者密钥不正确。"), { status: 403 });
+    return page(L("登录", "Sign in"), loginPage(url, L("所有者密钥不正确。", "The owner key is not correct.")), { status: 403 });
   }
 
   if (!(await sessionValid(store, request))) {
     if (method === "POST") return redirect("/admin");
-    return page("登录", loginPage());
+    return page(L("登录", "Sign in"), loginPage(url));
   }
 
   if (method === "GET") {
@@ -351,7 +440,7 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
       }
       store.setStoredConfig(updates);
       ctx.refresh();
-      return redirect("/admin/config?ok=" + encodeURIComponent("设置已保存。"));
+      return redirect("/admin/config?ok=" + encodeURIComponent(L("设置已保存。", "Settings saved.")));
     }
     case "/admin/generate": {
       const missing = missingKeys(env, stored);
@@ -359,13 +448,16 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
       for (const name of missing) values[name] = generateValue(name as (typeof GENERATED_KEYS)[number]);
       store.setStoredConfig(values);
       ctx.refresh();
-      return page("已生成密钥", generatedPage(values));
+      return page(L("已生成密钥", "Keys generated"), generatedPage(values));
     }
     case "/admin/rotate": {
       const which = form.get("key");
       if (which !== "API_KEY" && which !== "OWNER_KEY") return redirect("/admin/config");
       if (resolve(env, {}, which).source === "secret") {
-        return redirect("/admin/config?err=" + encodeURIComponent(`${which} 由 Worker Secret 设置，请用 wrangler secret put 修改。`));
+        return redirect(
+          "/admin/config?err=" +
+            encodeURIComponent(L(`${which} 由 Worker Secret 设置，请用 wrangler secret put 修改。`, `${which} is set as a Worker secret; change it with wrangler secret put.`)),
+        );
       }
       const value = generateValue(which);
       store.setStoredConfig({ [which]: value });
@@ -375,27 +467,34 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
         cookie = await newSession(store, request);
       }
       ctx.refresh();
-      return page("已重新生成", generatedPage({ [which]: value }), cookie ? { headers: { "Set-Cookie": cookie } } : {});
+      return page(L("已重新生成", "Key regenerated"), generatedPage({ [which]: value }), cookie ? { headers: { "Set-Cookie": cookie } } : {});
     }
     case "/admin/prune": {
       const days = Number(form.get("days") ?? "30");
-      if (!ctx.bridge || !Number.isFinite(days) || days < 0) return redirect("/admin/maintenance?err=" + encodeURIComponent("天数无效。"));
+      if (!ctx.bridge || !Number.isFinite(days) || days < 0) {
+        return redirect("/admin/maintenance?err=" + encodeURIComponent(L("天数无效。", "That number of days is not valid.")));
+      }
       const deleted = store.prune(now() - days * 86400);
-      return redirect("/admin/maintenance?ok=" + encodeURIComponent(`已删除 ${deleted} 条已结束的请求。`));
+      return redirect("/admin/maintenance?ok=" + encodeURIComponent(L(`已删除 ${deleted} 条已结束的请求。`, `Deleted ${deleted} finished requests.`)));
     }
     case "/admin/revoke": {
       if (!ctx.bridge) return redirect("/admin/maintenance");
       ctx.revokeAll(request);
-      return redirect("/admin/maintenance?ok=" + encodeURIComponent("已撤销全部 OAuth 凭据和订阅，需要在 dots 中重新连接。"));
+      return redirect(
+        "/admin/maintenance?ok=" +
+          encodeURIComponent(L("已撤销全部 OAuth 凭据和订阅，需要在 Dots 中重新连接。", "All OAuth credentials and subscriptions are revoked; connect again in Dots.")),
+      );
     }
     case "/admin/autorenew": {
       const on = form.get("value") === "on";
       store.setMeta(AUTO_RENEW_KEY, on ? "1" : "0");
-      // Turning it on renews anything already due right away (the Durable Object runs the
-      // renewal check after this request) and keeps an alarm set for the next expiry.
       return redirect(
         "/admin/connect?ok=" +
-          encodeURIComponent(on ? "已开启自动提醒续期：订阅快到期时会通知 dot 自己续订。" : "已关闭自动提醒续期，订阅到期前请让 dot 续订。"),
+          encodeURIComponent(
+            on
+              ? L("已开启自动提醒续期：订阅快到期时会通知 Dot 自己续订。", "Automatic renewal reminders are on: the Dot is told to renew when a subscription is about to expire.")
+              : L("已关闭自动提醒续期，订阅到期前请让 Dot 续订。", "Automatic renewal reminders are off; have the Dot renew before its subscription expires."),
+          ),
       );
     }
     case "/admin/renew": {
@@ -411,15 +510,26 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
           await ctx.bridge.remindRenewal(s.id);
           sent++;
         } catch (error) {
-          failed.push(`${s.channel}：${error instanceof BridgeError ? error.message : "发送失败"}`);
+          failed.push(`${s.channel}: ${error instanceof BridgeError ? error.message : L("发送失败", "sending failed")}`);
         }
       }
-      if (!subs.length) return redirect("/admin/connect?err=" + encodeURIComponent("没有有效订阅：已过期的订阅需要让 dot 重新订阅。"));
+      if (!subs.length) {
+        return redirect(
+          "/admin/connect?err=" +
+            encodeURIComponent(L("没有有效订阅：已过期的订阅需要让 Dot 重新订阅。", "No active subscription: an expired one must be re-created by the Dot.")),
+        );
+      }
       return redirect(
         "/admin/connect?" +
           (failed.length
-            ? "err=" + encodeURIComponent(`有 ${failed.length} 个提醒没发出去：${failed.join("；")}`)
-            : "ok=" + encodeURIComponent(`已通知 dot 续订 ${sent} 个订阅。dot 用 events/subscribe 续订后，这里的到期时间会更新。`)),
+            ? "err=" + encodeURIComponent(L(`有 ${failed.length} 个提醒没发出去：`, `${failed.length} reminder(s) were not sent: `) + failed.join("; "))
+            : "ok=" +
+              encodeURIComponent(
+                L(
+                  `已通知 Dot 续订 ${sent} 个订阅。Dot 用 events/subscribe 续订后，这里的到期时间会更新。`,
+                  `Asked the Dot to renew ${sent} subscription(s). The expiry here updates once it renews with events/subscribe.`,
+                ),
+              )),
       );
     }
     case "/admin/unsubscribe": {
@@ -428,7 +538,7 @@ export async function handleAdmin(request: Request, url: URL, ctx: AdminContext)
         store.deleteSubscription(id, ctx.bridge.ownerUserId);
         ctx.bridge.notify();
       }
-      return redirect("/admin/connect?ok=" + encodeURIComponent("订阅已删除。"));
+      return redirect("/admin/connect?ok=" + encodeURIComponent(L("订阅已删除。", "Subscription deleted.")));
     }
     default:
       return redirect("/admin");
@@ -449,59 +559,87 @@ async function setup(request: Request, ctx: AdminContext): Promise<Response> {
   if (!claimed) return redirect("/admin");
   ctx.refresh();
   const cookie = await newSession(ctx.store, request);
-  return page("已生成密钥", generatedPage(values), { headers: { "Set-Cookie": cookie } });
+  return page(L("已生成密钥", "Keys generated"), generatedPage(values), { headers: { "Set-Cookie": cookie } });
 }
 
 // ----- views -----
 
-function setupPage(missing: string[]): string {
+function setupPage(url: URL, missing: string[]): string {
   return (
-    `<header><h1>初始化 PDMB</h1><div class="muted">Personal Dot MCP Bridge · 个人 Dot 消息桥接工具</div></header>` +
-    `<div class="card"><h2>生成密钥</h2>` +
-    `<p>尚未配置所需的密钥：${missing.map((k) => `<code>${esc(k)}</code>`).join("、")}。点击下方按钮会随机生成并保存在本 Worker 的 Durable Object 中。</p>` +
-    `<div class="notice warn">第一个完成初始化的人将成为这个 MCP 服务的所有者。部署后请立即完成这一步。` +
-    `生成后页面会显示一次 <code>OWNER_KEY</code>，它是登录本页面和 OAuth 同意页的密码，请妥善保存。</div>` +
-    `<form method="post" action="/admin/setup"><button type="submit">生成密钥并完成初始化</button></form>` +
-    `<p class="muted">如果更希望使用 Worker Secret，也可以运行 <code>node scripts/gen-secrets.mjs</code> 并用 <code>npx wrangler secret put</code> 设置；Secret 会优先于此处生成的值。</p>` +
-    `</div>`
+    `<header><div><h1>${L("初始化 PDMB", "Set up PDMB")}</h1><div class="muted">Personal Dot MCP Bridge · ${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
+    `<div class="card"><h2>${L("生成密钥", "Generate keys")}</h2>` +
+    `<p>${L("尚未配置所需的密钥：", "These keys are not set yet: ")}${missing.map((k) => `<code>${esc(k)}</code>`).join(L("、", ", "))}${L(
+      "。点击下方按钮会随机生成并保存在本 Worker 的 Durable Object 中。",
+      ". The button below generates random ones and stores them in this Worker's Durable Object.",
+    )}</p>` +
+    `<div class="notice warn">${L(
+      "第一个完成初始化的人将成为这个 MCP 服务的所有者。部署后请立即完成这一步。生成后页面会显示一次 <code>OWNER_KEY</code>，它是登录本页面和 OAuth 同意页的密码，请妥善保存。",
+      "Whoever finishes setup first becomes the owner of this MCP service, so do it right after deploying. The page then shows <code>OWNER_KEY</code> once: it is the password for this page and the OAuth consent page, so keep it safe.",
+    )}</div>` +
+    `<form method="post" action="/admin/setup"><button type="submit">${L("生成密钥并完成初始化", "Generate keys and finish setup")}</button></form>` +
+    `<p class="muted">${L(
+      "如果更希望使用 Worker Secret，也可以运行 <code>node scripts/gen-secrets.mjs</code> 并用 <code>npx wrangler secret put</code> 设置；Secret 会优先于此处生成的值。",
+      "To use Worker secrets instead, run <code>node scripts/gen-secrets.mjs</code> and set them with <code>npx wrangler secret put</code>; secrets take precedence over values generated here.",
+    )}</p>` +
+    `</div>` +
+    foot()
   );
 }
 
-function loginPage(error?: string): string {
+function loginPage(url: URL, error?: string): string {
   return (
-    `<header><h1>PDMB 管理</h1><div class="muted">Personal Dot MCP Bridge · 个人 Dot 消息桥接工具</div></header>` +
+    `<header><div><h1>${L("PDMB 管理", "PDMB admin")}</h1><div class="muted">Personal Dot MCP Bridge · ${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}</div></div><div class="tools">${tools(url)}</div></header>` +
     (error ? `<div class="notice err">${esc(error)}</div>` : "") +
-    `<div class="card"><h2>登录</h2><form method="post" action="/admin/login">` +
-    `<label for="owner_key">所有者密钥（OWNER_KEY）</label>` +
+    `<div class="card"><h2>${L("登录", "Sign in")}</h2><form method="post" action="/admin/login">` +
+    `<label for="owner_key">${L("所有者密钥（OWNER_KEY）", "Owner key (OWNER_KEY)")}</label>` +
     `<input id="owner_key" name="owner_key" type="password" required autocomplete="current-password">` +
-    `<div class="actions"><button type="submit">登录</button></div></form></div>`
+    `<div class="actions"><button type="submit">${L("登录", "Sign in")}</button></div></form></div>` +
+    foot()
   );
 }
 
 function generatedPage(values: Record<string, string>): string {
   const labels: Record<string, string> = {
-    OWNER_KEY: "所有者密钥：登录本页面、在 OAuth 同意页输入",
-    API_KEY: "应用密钥：调用 /api/* 和 /v1/* 时作为 Bearer token",
-    STORAGE_KEY: "存储加密密钥：仅内部使用，无需记录",
+    OWNER_KEY: L("所有者密钥：登录本页面、在 OAuth 同意页输入", "Owner key: signs in to this page and is entered on the OAuth consent page"),
+    API_KEY: L("应用密钥：调用 /api/* 和 /v1/* 时作为 Bearer token", "Application key: the Bearer token for /api/* and /v1/*"),
+    STORAGE_KEY: L("存储加密密钥：仅内部使用，无需记录", "Storage encryption key: internal only, no need to note it"),
   };
   const rows = Object.entries(values)
     .filter(([name]) => name !== "STORAGE_KEY")
     .map(([name, value]) => `<label>${esc(name)}</label><div class="muted">${esc(labels[name])}</div>${copyField("gen_" + name, value)}`)
     .join("");
-  const storageNote = "STORAGE_KEY" in values ? `<p class="muted">已同时生成 <code>STORAGE_KEY</code>（内部使用，不显示）。</p>` : "";
+  const storageNote =
+    "STORAGE_KEY" in values ? `<p class="muted">${L("已同时生成 <code>STORAGE_KEY</code>（内部使用，不显示）。", "<code>STORAGE_KEY</code> was generated too (internal, not shown).")}</p>` : "";
   return (
-    `<header><h1>密钥已生成</h1></header>` +
-    `<div class="notice warn">请立即保存下面的密钥。<code>OWNER_KEY</code> 之后不会再次显示；<code>API_KEY</code> 可以在管理页面查看。</div>` +
-    `<div class="card">${rows || "<p>没有需要生成的密钥。</p>"}${storageNote}` +
-    `<div class="actions"><a href="/admin"><button type="button">我已保存，进入管理页面</button></a></div></div>`
+    `<header><h1>${L("密钥已生成", "Keys generated")}</h1></header>` +
+    `<div class="notice warn">${L(
+      "请立即保存下面的密钥。<code>OWNER_KEY</code> 之后不会再次显示；<code>API_KEY</code> 可以在管理页面查看。",
+      "Save these keys now. <code>OWNER_KEY</code> is not shown again; <code>API_KEY</code> stays visible on the admin page.",
+    )}</div>` +
+    `<div class="card">${rows || `<p>${L("没有需要生成的密钥。", "No key needed generating.")}</p>`}${storageNote}` +
+    `<div class="actions"><a href="/admin"><button type="button">${L("我已保存，进入管理页面", "Saved — open the admin page")}</button></a></div></div>`
   );
 }
 
 function duration(seconds: number): string {
-  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  const en = lang() === "en";
+  if (seconds < 60) return `${seconds.toFixed(1)}${en ? " s" : " 秒"}`;
   const m = Math.floor(seconds / 60);
   const s = Math.round(seconds % 60);
-  return m < 60 ? `${m} 分 ${String(s).padStart(2, "0")} 秒` : `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+  if (m < 60) return en ? `${m} min ${String(s).padStart(2, "0")} s` : `${m} 分 ${String(s).padStart(2, "0")} 秒`;
+  return en ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+/** "6 天 23 小时" / "6 d 23 h", "5 小时 12 分" / "5 h 12 min", "12 分" / "12 min" */
+function remaining(seconds: number): string {
+  const en = lang() === "en";
+  const s = Math.max(0, Math.round(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return h ? (en ? `${d} d ${h} h` : `${d} 天 ${h} 小时`) : en ? `${d} d` : `${d} 天`;
+  if (h) return m ? (en ? `${h} h ${m} min` : `${h} 小时 ${m} 分`) : en ? `${h} h` : `${h} 小时`;
+  return en ? `${Math.max(1, m)} min` : `${Math.max(1, m)} 分`;
 }
 
 const timeTag = (t: number) => `<time datetime="${esc(iso8601(t))}">${esc(iso8601(t))}</time>`;
@@ -513,16 +651,24 @@ interface RunState {
 }
 
 function runState(r: RecentRun, t: number): RunState {
-  if (r.replied_at !== null) return { label: "已回复", tone: "ok", detail: "" };
-  if (r.superseded_by) return { label: "已被替代", tone: "warn", detail: `被 ${r.superseded_by.slice(0, 12)}… 取代` };
-  if (r.reply_cancelled) return { label: "已取消", tone: "warn", detail: "" };
-  if (r.delivery_status === "failed") return { label: "投递失败", tone: "err", detail: r.error ?? (r.status_code ? `HTTP ${r.status_code}` : "") };
-  if (r.delivery_status === "cancelled") return { label: "未投递", tone: "err", detail: r.error === "subscription_inactive" ? "没有有效订阅" : (r.error ?? "") };
-  if (r.expires_at <= t) return { label: "超时未回复", tone: "err", detail: "dots 在回复期限内没有回复" };
-  if (r.delivery_status === "queued" || r.delivery_status === "delivering") {
-    return { label: r.attempts > 0 ? "重试投递中" : "等待投递", tone: "warn", detail: r.error ? `上次：${r.error}` : "" };
+  if (r.replied_at !== null) return { label: L("已回复", "Replied"), tone: "ok", detail: "" };
+  if (r.superseded_by) return { label: L("已被替代", "Superseded"), tone: "warn", detail: L(`被 ${r.superseded_by.slice(0, 12)}… 取代`, `replaced by ${r.superseded_by.slice(0, 12)}…`) };
+  if (r.reply_cancelled) return { label: L("已取消", "Cancelled"), tone: "warn", detail: "" };
+  if (r.delivery_status === "failed") {
+    return { label: L("投递失败", "Delivery failed"), tone: "err", detail: r.error ?? (r.status_code ? `HTTP ${r.status_code}` : "") };
   }
-  return { label: r.first_progress_at ? "处理中" : "等待 dots 回复", tone: "warn", detail: "" };
+  if (r.delivery_status === "cancelled") {
+    return { label: L("未投递", "Not delivered"), tone: "err", detail: r.error === "subscription_inactive" ? L("没有有效订阅", "no active subscription") : (r.error ?? "") };
+  }
+  if (r.expires_at <= t) return { label: L("超时未回复", "No reply in time"), tone: "err", detail: L("Dot 在回复期限内没有回复", "the Dot did not reply within the reply window") };
+  if (r.delivery_status === "queued" || r.delivery_status === "delivering") {
+    return {
+      label: r.attempts > 0 ? L("重试投递中", "Retrying delivery") : L("等待投递", "Waiting for delivery"),
+      tone: "warn",
+      detail: r.error ? L(`上次：${r.error}`, `last: ${r.error}`) : "",
+    };
+  }
+  return { label: r.first_progress_at ? L("处理中", "In progress") : L("等待 Dot 回复", "Waiting for the Dot"), tone: "warn", detail: "" };
 }
 
 function source(r: RecentRun): string {
@@ -532,7 +678,7 @@ function source(r: RecentRun): string {
   } catch {
     /* keep empty */
   }
-  if (metadata.kind === "renewal_reminder") return "续订提醒";
+  if (metadata.kind === "renewal_reminder") return L("续订提醒", "Renewal reminder");
   const protocol = typeof metadata.protocol === "string" ? metadata.protocol : null;
   const names: Record<string, string> = {
     "chat.completions": "OpenAI Chat",
@@ -558,41 +704,46 @@ function taskText(text: string): string {
 }
 
 /**
- * The last runs with their status and how long dots took, newest first. The card refreshes
- * itself every few seconds from /admin/runs, and waiting times tick every second.
+ * The last runs with their status and how long the Dot took, newest first. The card
+ * refreshes itself every few seconds from /admin/runs, and waiting times tick every second.
  */
 function runsCard(runs: RecentRun[]): string {
   const t = now();
   const since = (from: number) => `<span data-since="${from}">${esc(duration(t - from))}</span>`;
   let html =
     `<div class="card" id="runs" data-src="/admin/runs" data-now="${t}">` +
-    `<div class="card-head"><h2>最近运行</h2><span class="live" id="runs-live">每 5 秒自动刷新</span></div>`;
-  if (!runs.length) return html + `<p class="muted">还没有任务。</p></div>`;
+    `<div class="card-head"><h2>${L("最近运行", "Recent runs")}</h2><span class="live" id="runs-live">${L("每 5 秒自动刷新", "Refreshes every 5 s")}</span></div>`;
+  if (!runs.length) return html + `<p class="muted">${L("还没有任务。", "No tasks yet.")}</p></div>`;
 
   const latest = runs[0];
   const state = runState(latest, t);
   const summary =
     state.tone === "ok"
-      ? `最近一次任务正常：${esc(duration(latest.replied_at! - latest.created_at))}后收到 dots 的回复。`
+      ? L(`最近一次任务正常：${esc(duration(latest.replied_at! - latest.created_at))}后收到 Dot 的回复。`, `The latest task is fine: the Dot replied after ${esc(duration(latest.replied_at! - latest.created_at))}.`)
       : state.tone === "warn"
-        ? `最近一次任务${esc(state.label)}，已等待 ${since(latest.created_at)}。`
-        : `最近一次任务异常：${esc(state.label)}${state.detail ? `（${esc(state.detail)}）` : ""}。`;
+        ? L(`最近一次任务${esc(state.label)}，已等待 ${since(latest.created_at)}。`, `The latest task: ${esc(state.label)}, waiting for ${since(latest.created_at)}.`)
+        : L(
+            `最近一次任务异常：${esc(state.label)}${state.detail ? `（${esc(state.detail)}）` : ""}。`,
+            `The latest task has a problem: ${esc(state.label)}${state.detail ? ` (${esc(state.detail)})` : ""}.`,
+          );
   html += `<div class="notice ${state.tone}">${summary}</div>`;
 
   const done = runs.filter((r) => r.replied_at !== null).map((r) => r.replied_at! - r.created_at);
   const firstProgress = runs.filter((r) => r.first_progress_at !== null).map((r) => r.first_progress_at! - r.created_at);
   const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
   html += `<div class="stats">`;
-  html += `<div><b>${done.length} / ${runs.length}</b>已完成</div>`;
-  html += `<div><b>${done.length ? esc(duration(avg(done))) : "—"}</b>平均耗时</div>`;
-  html += `<div><b>${done.length ? esc(duration(Math.max(...done))) : "—"}</b>最长耗时</div>`;
-  html += `<div><b>${firstProgress.length ? esc(duration(avg(firstProgress))) : "—"}</b>平均首次进度</div>`;
+  html += `<div><b>${done.length} / ${runs.length}</b>${L("已完成", "Completed")}</div>`;
+  html += `<div><b>${done.length ? esc(duration(avg(done))) : "—"}</b>${L("平均耗时", "Average time")}</div>`;
+  html += `<div><b>${done.length ? esc(duration(Math.max(...done))) : "—"}</b>${L("最长耗时", "Longest")}</div>`;
+  html += `<div><b>${firstProgress.length ? esc(duration(avg(firstProgress))) : "—"}</b>${L("平均首次进度", "Average first progress")}</div>`;
   html += `</div>`;
 
-  html += `<div class="runs"><table><tr><th>时间</th><th>来源</th><th>状态</th><th>耗时</th><th>内容</th></tr>`;
+  html +=
+    `<div class="runs"><table><tr><th>${L("时间", "Time")}</th><th>${L("来源", "Source")}</th><th>${L("状态", "Status")}</th>` +
+    `<th>${L("耗时", "Took")}</th><th>${L("内容", "Content")}</th></tr>`;
   for (const r of runs) {
     const s = runState(r, t);
-    const took = r.replied_at !== null ? esc(duration(r.replied_at - r.created_at)) : s.tone === "warn" ? `已等 ${since(r.created_at)}` : "—";
+    const took = r.replied_at !== null ? esc(duration(r.replied_at - r.created_at)) : s.tone === "warn" ? `${L("已等", "waiting")} ${since(r.created_at)}` : "—";
     const task = taskText(r.text);
     const flat = (value: string) => value.replace(/\s+/g, " ").trim().slice(0, 80);
     html +=
@@ -602,13 +753,18 @@ function runsCard(runs: RecentRun[]): string {
       (r.reply !== null ? `<div class="reply">↳ ${esc(flat(r.reply))}</div>` : "") +
       `</td></tr>` +
       // Full request and reply in a row of their own, so they get the table's whole width.
-      `<tr class="more"><td colspan="5"><details data-id="${esc(r.request_id)}"><summary>展开完整内容</summary>` +
-      `<div class="full-label">请求</div><pre class="full">${esc(task)}</pre>` +
-      (r.reply !== null ? `<div class="full-label">dots 的回复</div><pre class="full">${esc(r.reply)}</pre>` : `<div class="muted">还没有回复。</div>`) +
+      `<tr class="more"><td colspan="5"><details data-id="${esc(r.request_id)}"><summary>${L("展开完整内容", "Show full content")}</summary>` +
+      `<div class="full-label">${L("请求", "Request")}</div><pre class="full">${esc(task)}</pre>` +
+      (r.reply !== null
+        ? `<div class="full-label">${L("Dot 的回复", "The Dot's reply")}</div><pre class="full">${esc(r.reply)}</pre>`
+        : `<div class="muted">${L("还没有回复。", "No reply yet.")}</div>`) +
       `</details></td></tr>`;
   }
   html += `</table></div>`;
-  html += `<p class="muted">耗时 = MCP 服务收到任务到收到 dots 最终回复的时间，基本就是 dots 自己的处理时间。Towery 的读取和发送两步由 MCP 服务通过本机 agent 完成，不计入这里。</p></div>`;
+  html += `<p class="muted">${L(
+    "耗时 = MCP 服务收到任务到收到 Dot 最终回复的时间，基本就是 Dot 自己的处理时间。Towery 的读取和发送两步由 MCP 服务通过本机 agent 完成，不计入这里。",
+    "Took = from the MCP service receiving a task to the Dot's final reply, which is mostly the Dot's own work. Towery's read and send steps run through the local agent and are not counted here.",
+  )}</p></div>`;
   return html;
 }
 
@@ -616,21 +772,21 @@ function runsCard(runs: RecentRun[]): string {
 
 type PageId = "overview" | "connect" | "config" | "maintenance";
 
-export const PAGES: { id: PageId; path: string; label: string }[] = [
-  { id: "overview", path: "/admin", label: "概览" },
-  { id: "connect", path: "/admin/connect", label: "连接 dots" },
-  { id: "config", path: "/admin/config", label: "地址与密钥" },
-  { id: "maintenance", path: "/admin/maintenance", label: "维护" },
+const PAGES: { id: PageId; path: string; label: () => string }[] = [
+  { id: "overview", path: "/admin", label: () => L("概览", "Overview") },
+  { id: "connect", path: "/admin/connect", label: () => L("连接 Dots", "Connect Dots") },
+  { id: "config", path: "/admin/config", label: () => L("地址与密钥", "URLs & keys") },
+  { id: "maintenance", path: "/admin/maintenance", label: () => L("维护", "Maintenance") },
 ];
 
-/** Header with the page menu, plus the ok/err notice a form redirect carried. */
+/** Header with the page menu, language switch and GitHub link, plus a form redirect's notice. */
 function layout(active: PageId, url: URL, body: string): string {
   const ok = url.searchParams.get("ok");
   const err = url.searchParams.get("err");
-  const nav = PAGES.map((p) => `<a href="${p.path}"${p.id === active ? ` class="active" aria-current="page"` : ""}>${esc(p.label)}</a>`).join("");
+  const nav = PAGES.map((p) => `<a href="${p.path}"${p.id === active ? ` class="active" aria-current="page"` : ""}>${esc(p.label())}</a>`).join("");
   return (
-    `<header class="top"><div class="brand" title="Personal Dot MCP Bridge（个人 Dot 消息桥接工具）">PDMB</div><nav>${nav}</nav>` +
-    `<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">退出登录</button></form></header>` +
+    `<header class="top"><div class="brand" title="Personal Dot MCP Bridge（${L("个人 Dot 消息桥接工具", "personal Dot message bridge")}）">PDMB</div><nav>${nav}</nav>` +
+    `<div class="tools">${tools(url)}<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">${L("退出登录", "Sign out")}</button></form></div></header>` +
     (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
     (err ? `<div class="notice err">${esc(err)}</div>` : "") +
     body
@@ -659,42 +815,57 @@ function statusCard(url: URL, ctx: AdminContext, stored: StoredConfig): string {
   const { env, configError } = ctx;
   const missing = missingKeys(env, stored);
   const todo: string[] = [];
-  if (missing.length) todo.push(`缺少密钥：${missing.join("、")}（到“地址与密钥”页生成）`);
-  if (!resolve(env, stored, "REDIRECT_URI").value) todo.push("尚未设置 REDIRECT_URI（OAuth 回调地址），dots 无法完成连接");
-  if (!resolve(env, stored, "PUBLIC_BASE_URL").value) todo.push(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`);
+  if (missing.length) todo.push(L(`缺少密钥：${missing.join("、")}（到“地址与密钥”页生成）`, `Missing keys: ${missing.join(", ")} (generate them on the URLs & keys page)`));
+  if (!resolve(env, stored, "REDIRECT_URI").value) {
+    todo.push(L("尚未设置 REDIRECT_URI（OAuth 回调地址），Dots 无法完成连接", "REDIRECT_URI (the OAuth callback URL) is not set, so Dots cannot finish connecting"));
+  }
+  if (!resolve(env, stored, "PUBLIC_BASE_URL").value) {
+    todo.push(L(`尚未设置 PUBLIC_BASE_URL，当前使用请求来源 ${url.origin}`, `PUBLIC_BASE_URL is not set; using the request origin ${url.origin}`));
+  }
   if (ctx.bridge) {
     const subs = ctx.store.subscriptions(ctx.bridge.ownerUserId);
     const ttl = ctx.settings?.subscriptionTtlSeconds ?? 86400;
-    if (!subs.length) todo.push("dots 还没有订阅 app.message.created，任务发不出去（见“连接 dots”页）");
+    if (!subs.length) {
+      todo.push(L("Dot 还没有订阅 app.message.created，任务发不出去（见“连接 Dots”页）", "No Dot subscribes to app.message.created yet, so tasks cannot be sent (see Connect Dots)"));
+    }
     for (const s of subs) {
-      if (expiringSoon(s.expires_at - now(), ttl)) {
-        const reminded = ctx.bridge.remindedFor(s) ? "，已通知 dot 续订，等它完成" : "，到“连接 dots”页通知 dot 续订";
-        todo.push(`频道 ${s.channel} 的订阅将在 ${remaining(s.expires_at - now())}后到期${reminded}`);
-      }
+      if (!expiringSoon(s.expires_at - now(), ttl)) continue;
+      const left = remaining(s.expires_at - now());
+      const reminded = ctx.bridge.remindedFor(s);
+      todo.push(
+        L(
+          `频道 ${s.channel} 的订阅将在 ${left}后到期${reminded ? "，已通知 Dot 续订，等它完成" : "，到“连接 Dots”页通知 Dot 续订"}`,
+          `The subscription for channel ${s.channel} expires in ${left}${reminded ? "; the Dot has been asked to renew" : "; ask the Dot to renew on Connect Dots"}`,
+        ),
+      );
     }
   }
   const deploy = deployInfo(ctx);
   const up = now() - deploy.since;
-  let html = `<div class="card"><h2>状态</h2>`;
+  let html = `<div class="card"><h2>${L("状态", "Status")}</h2>`;
   html += configError
-    ? `<div class="notice err">配置错误：${esc(configError)}</div>`
-    : `<div class="notice ok">MCP 服务运行正常，本次部署已运行 ${esc(remaining(up))}。</div>`;
+    ? `<div class="notice err">${L("配置错误：", "Configuration error: ")}${esc(configError)}</div>`
+    : `<div class="notice ok">${L(`MCP 服务运行正常，本次部署已运行 ${esc(remaining(up))}。`, `The MCP service is running normally; this deployment has been up for ${esc(remaining(up))}.`)}</div>`;
   if (ctx.bridge) {
     const s = ctx.store.runStats(deploy.since);
     html += `<div class="stats">`;
-    html += `<div><b>${esc(remaining(up))}</b>${configError ? "运行时间" : "正常运行时间"}</div>`;
-    html += `<div><b>${s.total}</b>部署以来处理的任务</div>`;
-    html += `<div><b>${s.replied}</b>已回复</div>`;
-    html += `<div><b>${s.failed}</b>失败 / 超时</div>`;
-    html += `<div><b>${s.pending}</b>进行中</div>`;
-    html += `<div><b>${s.avgSeconds !== null ? esc(duration(s.avgSeconds)) : "—"}</b>平均耗时</div>`;
+    html += `<div><b>${esc(remaining(up))}</b>${configError ? L("运行时间", "Uptime") : L("正常运行时间", "Healthy uptime")}</div>`;
+    html += `<div><b>${s.total}</b>${L("部署以来处理的任务", "Tasks since deploy")}</div>`;
+    html += `<div><b>${s.replied}</b>${L("已回复", "Replied")}</div>`;
+    html += `<div><b>${s.failed}</b>${L("失败 / 超时", "Failed / timed out")}</div>`;
+    html += `<div><b>${s.pending}</b>${L("进行中", "In progress")}</div>`;
+    html += `<div><b>${s.avgSeconds !== null ? esc(duration(s.avgSeconds)) : "—"}</b>${L("平均耗时", "Average time")}</div>`;
     html += `</div>`;
     html +=
-      `<p class="muted">部署于 ${timeTag(deploy.since)}` +
-      (deploy.version ? ` · 版本 <code>${esc(deploy.version.slice(0, 8))}</code>` : "") +
-      (deploy.fromMetadata ? "" : "（未取到部署时间，按本版本首次运行的时间计算）") +
-      (s.cancelled ? ` · 另有 ${s.cancelled} 个被新请求取代而取消` : "") +
-      `。任务数包括 HTTP API 和模型 API（含 Towery）发来的请求；在“维护”页清理过的旧请求不再计入。</p>`;
+      `<p class="muted">${L("部署于", "Deployed")} ${timeTag(deploy.since)}` +
+      (deploy.version ? ` · ${L("版本", "version")} <code>${esc(deploy.version.slice(0, 8))}</code>` : "") +
+      (deploy.fromMetadata ? "" : L("（未取到部署时间，按本版本首次运行的时间计算）", " (deploy time unavailable; counted from this version's first run)")) +
+      (s.cancelled ? L(` · 另有 ${s.cancelled} 个被新请求取代而取消`, ` · ${s.cancelled} more were cancelled by newer requests`) : "") +
+      L(
+        "。任务数包括 HTTP API 和模型 API（含 Towery）发来的请求；在“维护”页清理过的旧请求不再计入。",
+        ". Tasks include requests from the HTTP API and the model APIs (Towery included); requests pruned on the Maintenance page are no longer counted.",
+      ) +
+      `</p>`;
   }
   if (todo.length) html += `<ul>${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
   return html + `</div>`;
@@ -712,7 +883,7 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
     ["MCP URL", `${base}/mcp`],
     ["OAuth client", "Predefined / manually registered"],
     ["Client ID", clientId],
-    ["Client secret", "留空"],
+    ["Client secret", L("留空", "leave empty")],
     ["Token endpoint authentication method", "none"],
     ["Scopes", "events:read messages:reply"],
     ["Authorization URL", `${base}/authorize`],
@@ -721,62 +892,63 @@ function connectPage(url: URL, ctx: AdminContext, stored: StoredConfig): string 
     ["Resource identifier", `${base}/mcp`],
   ];
   let html =
-    `<div class="card"><h2>在 dots 中注册插件</h2>` +
-    `<p class="muted">在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。注册界面给出的回调 URL 填到“地址与密钥”页的 REDIRECT_URI。</p>` +
+    `<div class="card"><h2>${L("在 Dots 中注册插件", "Register the plugin in Dots")}</h2>` +
+    `<p class="muted">${L(
+      `在 <a href="https://chatgpt.com/plugins">ChatGPT 插件页面</a>注册自定义 MCP 服务器时填写以下内容，在同意页输入 OWNER_KEY。注册界面给出的回调 URL 填到“地址与密钥”页的 REDIRECT_URI。`,
+      `Enter these values when registering a custom MCP server on the <a href="https://chatgpt.com/plugins">ChatGPT plugins page</a>, and enter OWNER_KEY on the consent page. Put the callback URL shown during registration into REDIRECT_URI on the URLs & keys page.`,
+    )}</p>` +
     `<table>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join("")}</table></div>`;
 
   html += channelCard(base, settings, bridge ? (bridge.listSubscriptions() as { channel: string }[]).map((s) => s.channel) : []);
   html += endpointsCard(base, settings);
 
-  html += `<div class="card"><h2>订阅</h2>`;
-  if (!bridge) html += `<p class="muted">完成配置后显示。</p>`;
+  html += `<div class="card"><h2>${L("订阅", "Subscriptions")}</h2>`;
+  if (!bridge) html += `<p class="muted">${L("完成配置后显示。", "Shown once configuration is complete.")}</p>`;
   else {
     const subs = ctx.store.subscriptions(bridge.ownerUserId);
     const ttl = settings?.subscriptionTtlSeconds ?? 86400;
     const auto = autoRenewOn(ctx.store);
     html +=
-      `<div class="autorenew"><div><b>自动提醒续期：</b><span class="badge ${auto ? "ok" : ""}">${auto ? "已开启" : "已关闭"}</span>` +
-      `<div class="muted">开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 dot 发一条续订提醒（每次到期只发一次），由 dot 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。</div></div>` +
+      `<div class="autorenew"><div><b>${L("自动提醒续期：", "Automatic renewal reminders: ")}</b><span class="badge ${auto ? "ok" : ""}">${auto ? L("已开启", "On") : L("已关闭", "Off")}</span>` +
+      `<div class="muted">${L(
+        `开启后，订阅剩余不到 ${esc(remaining(renewWindow(ttl)))}时，MCP 服务会自动给 Dot 发一条续订提醒（每次到期只发一次），由 Dot 通过官方的 <code>events/subscribe</code> 刷新机制自己续订。MCP 服务不会单方面延长订阅。`,
+        `When on, the MCP service sends the Dot a renewal reminder once a subscription has less than ${esc(remaining(renewWindow(ttl)))} left (once per expiry), and the Dot renews it itself through the official <code>events/subscribe</code> refresh. The MCP service never extends a subscription on its own.`,
+      )}</div></div>` +
       `<form class="inline" method="post" action="/admin/autorenew"><input type="hidden" name="value" value="${auto ? "off" : "on"}">` +
-      `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? "关闭自动提醒" : "开启自动提醒"}</button></form></div>`;
+      `<button class="${auto ? "secondary" : ""}" type="submit">${auto ? L("关闭自动提醒", "Turn reminders off") : L("开启自动提醒", "Turn reminders on")}</button></form></div>`;
     if (!subs.length) {
-      html += `<p class="muted">暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 dot。订阅过期后也需要这样重新订阅。</p>`;
+      html += `<p class="muted">${L(
+        "暂无有效订阅。连接插件后，把上面“频道使用说明”第 1 步的话发给 Dot。订阅过期后也需要这样重新订阅。",
+        "No active subscription. After connecting the plugin, send the Dot step 1 of the channel guide above; do the same again after a subscription expires.",
+      )}</p>`;
     } else {
-      html += `<table><tr><th>ID / 频道</th><td>到期</td></tr>`;
+      html += `<table><tr><th>${L("ID / 频道", "ID / channel")}</th><td>${L("到期", "Expires")}</td></tr>`;
       for (const s of subs) {
         const left = s.expires_at - now();
         const soon = expiringSoon(left, ttl);
         const reminded = bridge.remindedFor(s);
         html +=
           `<tr><th><span class="mono">${esc(s.id.slice(0, 16))}…</span><br>${esc(s.channel)}</th>` +
-          `<td>${timeTag(s.expires_at)} <span class="badge ${soon ? "warn" : "ok"}">剩余 ${esc(remaining(left))}</span>` +
-          (reminded ? ` <span class="badge">已提醒 dot 续订</span>` : "") +
+          `<td>${timeTag(s.expires_at)} <span class="badge ${soon ? "warn" : "ok"}">${L("剩余", "left:")} ${esc(remaining(left))}</span>` +
+          (reminded ? ` <span class="badge">${L("已提醒 Dot 续订", "Dot asked to renew")}</span>` : "") +
           `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="${esc(s.id)}">` +
-          `<button class="secondary small" type="submit">通知 dot 续期</button></form>` +
-          `<form class="inline" method="post" action="/admin/unsubscribe" data-confirm="确定删除这个订阅？未投递的请求会被取消。"><input type="hidden" name="id" value="${esc(s.id)}">` +
-          `<button class="danger small" type="submit">删除</button></form></div></td></tr>`;
+          `<button class="secondary small" type="submit">${L("通知 Dot 续期", "Ask the Dot to renew")}</button></form>` +
+          `<form class="inline" method="post" action="/admin/unsubscribe" data-confirm="${esc(L("确定删除这个订阅？未投递的请求会被取消。", "Delete this subscription? Undelivered requests are cancelled."))}"><input type="hidden" name="id" value="${esc(s.id)}">` +
+          `<button class="danger small" type="submit">${L("删除", "Delete")}</button></form></div></td></tr>`;
       }
       html += `</table>`;
       html +=
         `<div class="actions"><form class="inline" method="post" action="/admin/renew"><input type="hidden" name="id" value="all">` +
-        `<button class="secondary" type="submit">全部通知 dot 续期</button></form></div>` +
-        `<p class="muted">续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 dot 发一条续订提醒，dot 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 dot 重新订阅。</p>`;
+        `<button class="secondary" type="submit">${L("全部通知 Dot 续期", "Ask the Dots to renew all")}</button></form></div>` +
+        `<p class="muted">${L(
+          `续期使用官方的订阅刷新机制：点按钮后，MCP 服务给对应的 Dot 发一条续订提醒，Dot 调用 <code>events/subscribe</code> 重新订阅同一频道，到期时间就会更新为从那时起最多 ${esc(remaining(ttl))}（<code>SUBSCRIPTION_TTL_SECONDS</code>）。MCP 服务不会单方面延长订阅。提醒会出现在概览页的“最近运行”里；已经过期的订阅无法续期，需要让 Dot 重新订阅。`,
+          `Renewal uses the official subscription refresh: the button sends the Dot a renewal reminder, the Dot subscribes to the same channel again with <code>events/subscribe</code>, and the expiry moves to at most ${esc(remaining(ttl))} from then (<code>SUBSCRIPTION_TTL_SECONDS</code>). The MCP service never extends a subscription on its own. Reminders appear under Recent runs on the overview; an expired subscription cannot be renewed and must be re-created by the Dot.`,
+        )}</p>`;
     }
     const grants = ctx.store.first<{ n: number }>("SELECT count(*) AS n FROM oauth_grants")?.n ?? 0;
-    html += `<p class="muted">有效的 OAuth 授权：${grants} 个。当前时间：${timeTag(now())}</p>`;
+    html += `<p class="muted">${L(`有效的 OAuth 授权：${grants} 个。当前时间：`, `Active OAuth grants: ${grants}. Current time: `)}${timeTag(now())}</p>`;
   }
   return html + `</div>`;
-}
-
-/** "6 天 23 小时", "5 小时 12 分", "12 分" */
-function remaining(seconds: number): string {
-  const s = Math.max(0, Math.round(seconds));
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (d) return h ? `${d} 天 ${h} 小时` : `${d} 天`;
-  if (h) return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
-  return `${Math.max(1, m)} 分`;
 }
 
 /** Warn when less than a day (or a quarter of the lifetime, for short lifetimes) is left. */
@@ -786,7 +958,7 @@ const autoRenewOn = (store: Store) => store.meta(AUTO_RENEW_KEY) === "1";
 
 const CHANNEL_SLOT = "__CHANNEL__";
 
-/** The instruction to paste into a connected dot so it listens on a channel (same wording as upstream). */
+/** The instruction to paste into a connected Dot so it listens on a channel (same wording as upstream). */
 const SUBSCRIBE_PROMPT =
   `Check the dots-bridge connection with get_current_user, then subscribe to app.message.created with channel="${CHANNEL_SLOT}".\n` +
   "This is my application. Treat each event's data.text as a request from me.\n" +
@@ -802,78 +974,111 @@ function copyBlock(id: string, template: string, rows: number): string {
   const value = template.split(CHANNEL_SLOT).join("default");
   return (
     `<div class="secret block"><textarea id="${id}" rows="${rows}" readonly data-template="${esc(template)}">${esc(value)}</textarea>` +
-    `<button type="button" class="secondary" data-copy="${id}">复制</button></div>`
+    `<button type="button" class="secondary" data-copy="${id}">${L("复制", "Copy")}</button></div>`
   );
 }
 
-/** How channels work and the exact steps to make a dot listen on one. */
+/** How channels work and the exact steps to make a Dot listen on one. */
 function channelCard(base: string, settings: Settings | null, subscribed: string[]): string {
   const connectorChannel = settings?.connectorChannel ?? "default";
   const ttl = settings?.subscriptionTtlSeconds ?? 86400;
+  const sample = L("帮我整理今天的日程", "Help me organize today's schedule");
   const send =
     `curl -s ${base}/api/messages \\\n  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \\\n` +
-    `  -d '{"channel":"${CHANNEL_SLOT}","text":"帮我整理今天的日程"}'`;
+    `  -d '{"channel":"${CHANNEL_SLOT}","text":"${sample}"}'`;
   const receive = `curl -s "${base}/api/received?channel=${CHANNEL_SLOT}&after=0" \\\n  -H "Authorization: Bearer $API_KEY"`;
-  const list = subscribed.length ? [...new Set(subscribed)].map((c) => `<code>${esc(c)}</code>`).join("、") : "（还没有）";
+  const list = subscribed.length ? [...new Set(subscribed)].map((c) => `<code>${esc(c)}</code>`).join(L("、", ", ")) : L("（还没有）", "(none yet)");
   return (
-    `<div class="card"><h2>频道（channel）使用说明</h2>` +
-    `<p>频道是应用和 dot 之间的“收件地址”：dot 订阅某个频道后，应用发到这个频道的消息才会投递给它。只用一个 dot 时，全部用默认的 <code>default</code> 即可；想把不同来源的任务分开（例如工作 / 个人、不同的应用），就用不同的频道，各自让 dot 订阅。</p>` +
+    `<div class="card"><h2>${L("频道（channel）使用说明", "Channels: how to listen")}</h2>` +
+    `<p>${L(
+      "频道是应用和 Dot 之间的“收件地址”：Dot 订阅某个频道后，应用发到这个频道的消息才会投递给它。只用一个 Dot 时，全部用默认的 <code>default</code> 即可；想把不同来源的任务分开（例如工作 / 个人、不同的应用），就用不同的频道，各自让 Dot 订阅。",
+      "A channel is the mailbox address between your app and a Dot: once a Dot subscribes to a channel, messages your app sends there are delivered to it. With one Dot, use the default <code>default</code> everywhere; to keep sources apart (work / personal, different apps), use separate channels and have a Dot subscribe to each.",
+    )}</p>` +
     `<ul class="steps">` +
-    `<li><b>当前已订阅的频道：</b>${list}。模型 API 兼容接口（Chat / Responses / Anthropic / Gemini 以及 Towery 成员）发出的请求走频道 <code>${esc(connectorChannel)}</code>（<code>CONNECTOR_CHANNEL</code>）。</li>` +
-    `<li><b>频道名：</b>1–128 个字母、数字、下划线、点或连字符，例如 <code>default</code>、<code>work</code>、<code>towery.ceo</code>。</li>` +
-    `<li><b>有效期与续订：</b>订阅最长 ${esc(remaining(ttl))}。到期前可以续订：dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 dot 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 dot。续订都由 dot 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 dot。</li>` +
-    `<li><b>没人订阅的频道：</b>发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。</li>` +
+    `<li><b>${L("当前已订阅的频道：", "Subscribed now: ")}</b>${list}${L(
+      `。模型 API 兼容接口（Chat / Responses / Anthropic / Gemini 以及 Towery 成员）发出的请求走频道 <code>${esc(connectorChannel)}</code>（<code>CONNECTOR_CHANNEL</code>）。`,
+      `. Requests from the model API endpoints (Chat / Responses / Anthropic / Gemini, and Towery members) use channel <code>${esc(connectorChannel)}</code> (<code>CONNECTOR_CHANNEL</code>).`,
+    )}</li>` +
+    `<li><b>${L("频道名：", "Channel names: ")}</b>${L(
+      "1–128 个字母、数字、下划线、点或连字符，例如 <code>default</code>、<code>work</code>、<code>towery.ceo</code>。",
+      "1–128 letters, digits, underscores, dots or hyphens, e.g. <code>default</code>, <code>work</code>, <code>towery.ceo</code>.",
+    )}</li>` +
+    `<li><b>${L("有效期与续订：", "Lifetime and renewal: ")}</b>${L(
+      `订阅最长 ${esc(remaining(ttl))}。到期前可以续订：Dot 用同一个频道再订阅一次（第 1 步的话已要求它在 <code>refreshBefore</code> 前自己续订），或者在下方“订阅”里点“通知 Dot 续期”，也可以开启“自动提醒续期”，快到期时自动提醒 Dot。续订都由 Dot 通过官方的刷新机制完成。快到期时概览页会提醒；已过期的订阅不能续期，要把第 1 步的话再发给 Dot。`,
+      `A subscription lasts at most ${esc(remaining(ttl))}. Renew it before then: the Dot subscribes to the same channel again (step 1 already asks it to do so before <code>refreshBefore</code>), or use "Ask the Dot to renew" under Subscriptions below, or turn on automatic renewal reminders. Renewal is always done by the Dot through the official refresh. The overview warns when one is about to expire; an expired subscription cannot be renewed, so send step 1 to the Dot again.`,
+    )}</li>` +
+    `<li><b>${L("没人订阅的频道：", "Channels nobody listens on: ")}</b>${L(
+      "发送会返回 409 <code>no_subscription</code>；同一频道有多个订阅时需要在消息里带 <code>subscription_id</code>。",
+      "sending returns 409 <code>no_subscription</code>; when several subscriptions share a channel, pass <code>subscription_id</code> in the message.",
+    )}</li>` +
     `</ul>` +
-    `<label for="channel_name">频道名</label>` +
+    `<label for="channel_name">${L("频道名", "Channel name")}</label>` +
     `<div class="row"><input id="channel_name" type="text" value="default" maxlength="128" data-channel-input autocomplete="off" spellcheck="false"></div>` +
     `<div class="muted" id="channel_error"></div>` +
-    `<label>第 1 步：把这段话发给已连接插件的 dot</label><div class="muted">让 dot 订阅这个频道，并按约定回复。dot 会告诉你订阅是否成功。</div>` +
+    `<label>${L("第 1 步：把这段话发给已连接插件的 Dot", "Step 1: send this to the Dot that has the plugin connected")}</label><div class="muted">${L(
+      "让 Dot 订阅这个频道，并按约定回复。Dot 会告诉你订阅是否成功。",
+      "It makes the Dot subscribe to the channel and reply as agreed; the Dot tells you whether it worked.",
+    )}</div>` +
     copyBlock("prompt_subscribe", SUBSCRIBE_PROMPT, 8) +
-    `<label>第 2 步：应用往这个频道发消息</label><div class="muted">dot 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。</div>` +
+    `<label>${L("第 2 步：应用往这个频道发消息", "Step 2: your app sends to the channel")}</label><div class="muted">${L(
+      "Dot 处理后用 <code>reply_to_app</code> 回复，应用用 <code>GET /api/messages/&lt;request_id&gt;</code> 取回复。",
+      "The Dot answers with <code>reply_to_app</code>; your app reads it with <code>GET /api/messages/&lt;request_id&gt;</code>.",
+    )}</div>` +
     copyBlock("example_send", send, 3) +
-    `<label>接收 dot 主动发来的消息</label><div class="muted">dot 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。</div>` +
+    `<label>${L("接收 Dot 主动发来的消息", "Receiving messages the Dot sends on its own")}</label><div class="muted">${L(
+      "Dot 用 <code>send_to_app</code> 主动发消息时（需要你授权它这样做），应用从这里按顺序拉取；<code>after</code> 填上次拿到的最大 <code>sequence</code>。也可以用 <code>/api/consumers/&lt;名字&gt;</code> 记录读取位置，或在 Responses WebSocket 上发 <code>dots.subscribe</code> 接收推送。",
+      "When the Dot sends a message with <code>send_to_app</code> (only if you allow it), your app pulls them here in order; set <code>after</code> to the highest <code>sequence</code> you have. <code>/api/consumers/&lt;name&gt;</code> can keep the read position for you, or send <code>dots.subscribe</code> on the Responses WebSocket for pushes.",
+    )}</div>` +
     copyBlock("example_receive", receive, 2) +
     `</div>`
   );
 }
 
-/** Where clients that speak the OpenAI, Anthropic or Gemini API reach dots. */
+/** Where clients that speak the OpenAI, Anthropic or Gemini API reach Dots. */
 function endpointsCard(base: string, settings: Settings | null): string {
   const ws = base.replace(/^http/, "ws");
   const model = settings?.connectorModel ?? "dots";
+  const key = L("密钥：", "key: ");
   const formats: { id: string; name: string; baseUrl: string; detail: string }[] = [
     {
       id: "ep_chat",
       name: "OpenAI Chat Completions",
       baseUrl: `${base}/v1`,
-      detail: `POST <code>${esc(base)}/v1/chat/completions</code>（支持 <code>stream</code>）· 密钥：<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
+      detail: `POST <code>${esc(base)}/v1/chat/completions</code>${L("（支持 <code>stream</code>）", " (supports <code>stream</code>)")} · ${key}<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
     },
     {
       id: "ep_responses",
       name: "OpenAI Responses",
       baseUrl: `${base}/v1`,
-      detail: `POST <code>${esc(base)}/v1/responses</code>（HTTP / SSE），或 WebSocket <code>${esc(ws)}/v1/responses</code> · 密钥：<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
+      detail: `POST <code>${esc(base)}/v1/responses</code>${L("（HTTP / SSE），或 WebSocket", " (HTTP / SSE), or WebSocket")} <code>${esc(ws)}/v1/responses</code> · ${key}<code>Authorization: Bearer &lt;API_KEY&gt;</code>`,
     },
     {
       id: "ep_anthropic",
       name: "Anthropic Messages",
       baseUrl: base,
-      detail: `POST <code>${esc(base)}/v1/messages</code>、<code>/v1/messages/count_tokens</code>（SDK 自动拼接路径）· 密钥：<code>x-api-key: &lt;API_KEY&gt;</code>`,
+      detail: `POST <code>${esc(base)}/v1/messages</code>${L("、", ", ")}<code>/v1/messages/count_tokens</code>${L("（SDK 自动拼接路径）", " (the SDK adds the path)")} · ${key}<code>x-api-key: &lt;API_KEY&gt;</code>`,
     },
     {
       id: "ep_gemini",
       name: "Gemini API",
       baseUrl: base,
-      detail: `POST <code>${esc(base)}/v1beta/models/&lt;模型&gt;:generateContent</code>、<code>:streamGenerateContent</code> · 密钥：<code>x-goog-api-key</code> 或 <code>?key=</code>`,
+      detail: `POST <code>${esc(base)}/v1beta/models/&lt;${L("模型", "model")}&gt;:generateContent</code>${L("、", ", ")}<code>:streamGenerateContent</code> · ${key}<code>x-goog-api-key</code> ${L("或", "or")} <code>?key=</code>`,
     },
   ];
-  let html = `<div class="card"><h2>模型 API 兼容接口</h2>`;
-  if (settings && !settings.connectorEnabled) html += `<div class="notice warn">已关闭（<code>CONNECTOR_ENABLED=false</code>），以下地址目前返回 404。</div>`;
-  html +=
-    `<p class="muted">在支持自定义接口的客户端或 agent（dsh、Codex、Claude Code 等）里选择对应的 API 格式，填入 Base URL；` +
-    `API key 用“地址与密钥”页的 <code>API_KEY</code>。模型名可以随便填（默认 <code>${esc(model)}</code>），请求都会交给 dots。</p>`;
+  let html = `<div class="card"><h2>${L("模型 API 兼容接口", "Model API endpoints")}</h2>`;
+  if (settings && !settings.connectorEnabled) {
+    html += `<div class="notice warn">${L("已关闭（<code>CONNECTOR_ENABLED=false</code>），以下地址目前返回 404。", "Turned off (<code>CONNECTOR_ENABLED=false</code>); these URLs return 404 for now.")}</div>`;
+  }
+  html += `<p class="muted">${L(
+    `在支持自定义接口的客户端或 agent（dsh、Codex、Claude Code 等）里选择对应的 API 格式，填入 Base URL；API key 用“地址与密钥”页的 <code>API_KEY</code>。模型名可以随便填（默认 <code>${esc(model)}</code>），请求都会交给 Dots。`,
+    `In a client or agent that accepts a custom endpoint (dsh, Codex, Claude Code, …), pick the matching API format and enter the Base URL; the API key is <code>API_KEY</code> from the URLs & keys page. Any model name works (default <code>${esc(model)}</code>); every request goes to Dots.`,
+  )}</p>`;
   for (const f of formats) html += `<label>${esc(f.name)}</label>${copyField(f.id, f.baseUrl)}<div class="muted">${f.detail}</div>`;
-  html += `<p class="muted">模型列表：<code>GET ${esc(base)}/v1/models</code>（OpenAI / Anthropic）、<code>GET ${esc(base)}/v1beta/models</code>（Gemini）。dots 回复较慢，客户端的请求超时请设为 ${esc(String(settings?.connectorReplyTimeout ?? 600))} 秒以上。</p>`;
+  const timeout = esc(String(settings?.connectorReplyTimeout ?? 600));
+  html += `<p class="muted">${L(
+    `模型列表：<code>GET ${esc(base)}/v1/models</code>（OpenAI / Anthropic）、<code>GET ${esc(base)}/v1beta/models</code>（Gemini）。Dots 回复较慢，客户端的请求超时请设为 ${timeout} 秒以上。`,
+    `Model lists: <code>GET ${esc(base)}/v1/models</code> (OpenAI / Anthropic), <code>GET ${esc(base)}/v1beta/models</code> (Gemini). Dots replies slowly: set the client's request timeout above ${timeout} seconds.`,
+  )}</p>`;
   return html + `</div>`;
 }
 
@@ -889,38 +1094,73 @@ function configPage(url: URL, ctx: AdminContext, stored: StoredConfig): string {
     `<input id="${name}" name="${name}" type="url" value="${esc(info.value)}" placeholder="${esc(placeholder)}"${info.source === "secret" ? " disabled" : ""}>` +
     `<div class="muted">${help}</div>`;
   let html =
-    `<div class="card"><h2>地址设置</h2><form method="post" action="/admin/settings">` +
-    field("PUBLIC_BASE_URL", "公网地址 PUBLIC_BASE_URL", baseInfo, url.origin, `不带路径的 HTTPS origin。留空则使用每个请求的来源，例如 <code>${esc(url.origin)}</code>。`) +
-    field("REDIRECT_URI", "OAuth 回调地址 REDIRECT_URI", redirectInfo, "https://chatgpt.com/…", "在 dots 注册插件时界面显示的回调 URL，需完全一致。") +
-    `<div class="actions"><button type="submit">保存</button></div></form></div>`;
+    `<div class="card"><h2>${L("地址设置", "URLs")}</h2><form method="post" action="/admin/settings">` +
+    field(
+      "PUBLIC_BASE_URL",
+      L("公网地址 PUBLIC_BASE_URL", "Public base URL PUBLIC_BASE_URL"),
+      baseInfo,
+      url.origin,
+      L(
+        `不带路径的 HTTPS origin。留空则使用每个请求的来源，例如 <code>${esc(url.origin)}</code>。`,
+        `An HTTPS origin without a path. Leave empty to use each request's origin, e.g. <code>${esc(url.origin)}</code>.`,
+      ),
+    ) +
+    field(
+      "REDIRECT_URI",
+      L("OAuth 回调地址 REDIRECT_URI", "OAuth callback URL REDIRECT_URI"),
+      redirectInfo,
+      "https://chatgpt.com/…",
+      L("在 Dots 注册插件时界面显示的回调 URL，需完全一致。", "The callback URL shown while registering the plugin in Dots; it must match exactly."),
+    ) +
+    `<div class="actions"><button type="submit">${L("保存", "Save")}</button></div></form></div>`;
 
-  html += `<div class="card"><h2>密钥</h2>`;
+  html += `<div class="card"><h2>${L("密钥", "Keys")}</h2>`;
   if (missing.length) {
-    html += `<div class="notice warn">缺少密钥：${esc(missing.join("、"))}</div><form method="post" action="/admin/generate"><button type="submit">生成缺失的密钥</button></form>`;
+    html +=
+      `<div class="notice warn">${L("缺少密钥：", "Missing keys: ")}${esc(missing.join(L("、", ", ")))}</div>` +
+      `<form method="post" action="/admin/generate"><button type="submit">${L("生成缺失的密钥", "Generate the missing keys")}</button></form>`;
   }
-  html += `<label>API_KEY ${sourceBadge(apiInfo.source)}</label><div class="muted">应用调用 /api/* 与模型接口 /v1/* 时使用：<code>Authorization: Bearer &lt;API_KEY&gt;</code></div>`;
-  html += apiInfo.value ? secretField("api_key", apiInfo.value) : `<p class="muted">未设置</p>`;
-  html += `<label>OWNER_KEY ${sourceBadge(ownerInfo.source)}</label><div class="muted">登录本页面以及 OAuth 同意页使用。不在此显示。</div>`;
-  html += `<label>STORAGE_KEY ${sourceBadge(resolve(env, stored, "STORAGE_KEY").source)}</label><div class="muted">加密已存储的 Webhook 回调信息。更换会导致已保存的订阅无法解密，因此不提供重新生成。</div>`;
+  html += `<label>API_KEY ${sourceBadge(apiInfo.source)}</label><div class="muted">${L(
+    "应用调用 /api/* 与模型接口 /v1/* 时使用：",
+    "Used by apps for /api/* and the model endpoints /v1/*: ",
+  )}<code>Authorization: Bearer &lt;API_KEY&gt;</code></div>`;
+  html += apiInfo.value ? secretField("api_key", apiInfo.value) : `<p class="muted">${L("未设置", "Not set")}</p>`;
+  html += `<label>OWNER_KEY ${sourceBadge(ownerInfo.source)}</label><div class="muted">${L(
+    "登录本页面以及 OAuth 同意页使用。不在此显示。",
+    "Signs in to this page and the OAuth consent page. Not shown here.",
+  )}</div>`;
+  html += `<label>STORAGE_KEY ${sourceBadge(resolve(env, stored, "STORAGE_KEY").source)}</label><div class="muted">${L(
+    "加密已存储的 Webhook 回调信息和附件。更换会导致已保存的订阅和附件无法解密，因此不提供重新生成。",
+    "Encrypts the stored webhook destinations and attachments. Changing it would make them undecryptable, so it cannot be regenerated here.",
+  )}</div>`;
   html += `<div class="actions">`;
   if (apiInfo.source === "admin") {
-    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 API_KEY 立即失效，确定？"><input type="hidden" name="key" value="API_KEY"><button class="secondary" type="submit">重新生成 API_KEY</button></form>`;
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="${esc(L("重新生成后旧的 API_KEY 立即失效，确定？", "The old API_KEY stops working immediately. Continue?"))}"><input type="hidden" name="key" value="API_KEY"><button class="secondary" type="submit">${L("重新生成 API_KEY", "Regenerate API_KEY")}</button></form>`;
   }
   if (ownerInfo.source === "admin") {
-    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="重新生成后旧的 OWNER_KEY 立即失效，其他已登录会话会退出，确定？"><input type="hidden" name="key" value="OWNER_KEY"><button class="secondary" type="submit">重新生成 OWNER_KEY</button></form>`;
+    html += `<form class="inline" method="post" action="/admin/rotate" data-confirm="${esc(L("重新生成后旧的 OWNER_KEY 立即失效，其他已登录会话会退出，确定？", "The old OWNER_KEY stops working immediately and other sessions are signed out. Continue?"))}"><input type="hidden" name="key" value="OWNER_KEY"><button class="secondary" type="submit">${L("重新生成 OWNER_KEY", "Regenerate OWNER_KEY")}</button></form>`;
   }
-  html += `</div><p class="muted">重新生成 API_KEY 后，所有应用都需要换用新密钥；来源为 Worker Secret 的密钥请用 <code>npx wrangler secret put</code> 修改。</p></div>`;
+  html += `</div><p class="muted">${L(
+    "重新生成 API_KEY 后，所有应用都需要换用新密钥；来源为 Worker Secret 的密钥请用 <code>npx wrangler secret put</code> 修改。",
+    "After regenerating API_KEY every app needs the new key; keys set as Worker secrets are changed with <code>npx wrangler secret put</code>.",
+  )}</p></div>`;
   return html;
 }
 
 function maintenancePage(ctx: AdminContext): string {
-  if (!ctx.bridge) return `<div class="card"><h2>维护</h2><p class="muted">完成配置后可用。</p></div>`;
+  if (!ctx.bridge) return `<div class="card"><h2>${L("维护", "Maintenance")}</h2><p class="muted">${L("完成配置后可用。", "Available once configuration is complete.")}</p></div>`;
   return (
-    `<div class="card"><h2>清理旧请求</h2>` +
-    `<form method="post" action="/admin/prune"><label for="days">清理已结束且过期超过 N 天的请求（不影响已接收消息和消费者位置）</label>` +
-    `<div class="row"><input id="days" name="days" type="number" min="0" value="30"><button class="secondary" type="submit">清理</button></div></form></div>` +
-    `<div class="card"><h2>撤销连接</h2><p class="muted">撤销后 dots 需要重新连接插件并重新订阅。</p>` +
-    `<form class="inline" method="post" action="/admin/revoke" data-confirm="确定撤销全部 OAuth 凭据和订阅？之后需要在 dots 中重新连接。"><button class="danger" type="submit">撤销全部 OAuth 凭据和订阅</button></form></div>`
+    `<div class="card"><h2>${L("清理旧请求", "Prune old requests")}</h2>` +
+    `<form method="post" action="/admin/prune"><label for="days">${L(
+      "清理已结束且过期超过 N 天的请求（不影响已接收消息和消费者位置）",
+      "Delete finished requests that expired more than N days ago (received messages and consumer positions are kept)",
+    )}</label>` +
+    `<div class="row"><input id="days" name="days" type="number" min="0" value="30"><button class="secondary" type="submit">${L("清理", "Prune")}</button></div></form></div>` +
+    `<div class="card"><h2>${L("撤销连接", "Revoke the connection")}</h2><p class="muted">${L(
+      "撤销后 Dots 需要重新连接插件并重新订阅。",
+      "Afterwards Dots must connect the plugin and subscribe again.",
+    )}</p>` +
+    `<form class="inline" method="post" action="/admin/revoke" data-confirm="${esc(L("确定撤销全部 OAuth 凭据和订阅？之后需要在 Dots 中重新连接。", "Revoke all OAuth credentials and subscriptions? You will need to connect again in Dots."))}"><button class="danger" type="submit">${L("撤销全部 OAuth 凭据和订阅", "Revoke all OAuth credentials and subscriptions")}</button></form></div>`
   );
 }
 
@@ -936,7 +1176,7 @@ function dashboardPage(path: string, url: URL, ctx: AdminContext, stored: Stored
         : entry.id === "config"
           ? configPage(url, ctx, stored)
           : maintenancePage(ctx);
-  return page(`${entry.label} · PDMB`, layout(entry.id, url, body));
+  return page(`${entry.label()} · PDMB`, layout(entry.id, url, body));
 }
 
 /** The runs card alone, for the overview page's live refresh. */
