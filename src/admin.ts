@@ -107,29 +107,24 @@ max-height:360px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Consola
 color:var(--text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 ul.steps{padding-left:20px;margin:8px 0}ul.steps li{margin:4px 0}
 #channel_name{max-width:280px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-#channel_error{color:var(--danger)}
-.tz{margin-top:24px;text-align:center}
-@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
+#channel_error{color:var(--danger)}@media (max-width:560px){header.top{gap:10px}nav{order:3;flex-basis:100%}}
 `;
 
 const SCRIPT = `
-// Every time on the page is shown in the browser's time zone (the server sends UTC).
-const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-function zoneLabel() {
-  const minutes = -new Date().getTimezoneOffset();
-  const sign = minutes >= 0 ? "+" : "-";
-  const abs = Math.abs(minutes);
-  const offset = "UTC" + sign + Math.floor(abs / 60) + (abs % 60 ? ":" + String(abs % 60).padStart(2, "0") : "");
-  return zone ? zone + "（" + offset + "）" : offset;
+// Every time on the page is shown in the browser's time zone (the server sends UTC),
+// followed by the zone's abbreviation, e.g. "2026/12/7 14:52:25 UTC+8" or "… EST".
+function zoneAbbr(d) {
+  const part = new Intl.DateTimeFormat("en-US", { timeZoneName: "short" }).formatToParts(d).find((p) => p.type === "timeZoneName");
+  const name = part ? part.value : "";
+  return name.startsWith("GMT") ? "UTC" + name.slice(3) : name;
 }
 function localTimes(root) {
   for (const t of root.querySelectorAll("time[datetime]")) {
     const d = new Date(t.getAttribute("datetime"));
     if (isNaN(d)) continue;
-    t.textContent = d.toLocaleString("zh-CN", { hour12: false });
+    t.textContent = d.toLocaleString("zh-CN", { hour12: false }) + " " + zoneAbbr(d);
     t.title = d.toLocaleString("zh-CN", { hour12: false, timeZoneName: "long" });
   }
-  for (const el of root.querySelectorAll("[data-tz]")) el.textContent = zoneLabel();
 }
 localTimes(document);
 // Same format as the server's duration()
@@ -167,7 +162,7 @@ async function refreshRuns() {
     card.replaceWith(next);
     syncClock();
     const stamp = document.getElementById("runs-live");
-    if (stamp) stamp.textContent = "每 5 秒自动刷新 · 更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    if (stamp) stamp.textContent = "每 5 秒自动刷新 · 更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false }) + " " + zoneAbbr(new Date());
   } catch {
     if (live) { live.classList.add("stale"); live.textContent = "自动刷新失败，可能需要重新登录"; }
   }
@@ -613,8 +608,7 @@ function layout(active: PageId, url: URL, body: string): string {
     `<form class="inline" method="post" action="/admin/logout"><button class="secondary small" type="submit">退出登录</button></form></header>` +
     (ok ? `<div class="notice ok">${esc(ok)}</div>` : "") +
     (err ? `<div class="notice err">${esc(err)}</div>` : "") +
-    body +
-    `<p class="muted tz">页面上的时间按浏览器所在时区显示：<span data-tz>UTC</span>。API 返回的时间仍是 UTC（ISO 8601）。</p>`
+    body
   );
 }
 
