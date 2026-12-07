@@ -71,7 +71,9 @@ html = await (await fetch(BASE + "/admin/connect", { headers: { cookie: login } 
 check("connect page shows the MCP URL", html.includes(`${BASE}/mcp`) && /class="active"[^>]*>连接 Dots/.test(html), html);
 check(
   "header links to GitHub and offers 中文 / English",
-  html.includes('href="https://github.com/zhugeyufeng/dots-bridge-cfworkers"') && html.includes('href="/admin/connect?lang=en"') && html.includes('href="/admin/connect?lang=zh"'),
+  /<a class="gh" href="https:\/\/github\.com\/zhugeyufeng\/dots-bridge-cfworkers"[^>]*><svg [^>]*aria-hidden="true"[\s\S]*?<\/svg>GitHub<\/a>/.test(html) &&
+    html.includes('href="/admin/connect?lang=en"') &&
+    html.includes('href="/admin/connect?lang=zh"'),
 );
 res = await fetch(BASE + "/admin/connect?lang=en", { redirect: "manual", headers: { cookie: login } });
 const langCookie = (res.headers.get("set-cookie") ?? "").split(";")[0];

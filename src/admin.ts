@@ -31,6 +31,9 @@ const COOKIE = "dots_admin";
 const LANG_COOKIE = "pdmb_lang";
 const SESSION_TTL = 12 * 3600;
 export const REPO_URL = "https://github.com/zhugeyufeng/dots-bridge-cfworkers";
+/** GitHub's mark (Octicons "mark-github", MIT), drawn in the link's text color. */
+const GITHUB_MARK =
+  `<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>`;
 
 export interface AdminContext {
   env: Env;
@@ -128,6 +131,7 @@ nav a.active{background:var(--accent);color:var(--accent-text)}
 .tools a{color:var(--muted);text-decoration:none;white-space:nowrap}.tools a:hover{color:var(--text)}
 .tools a.current{color:var(--text);font-weight:600}
 .lang a+a::before{content:"/";color:var(--border);margin:0 6px}
+a.gh{display:inline-flex;align-items:center;gap:5px}a.gh svg{flex:none;fill:currentColor}
 button.small{padding:5px 10px;font-size:13px}
 .card-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .live{font-size:12px;color:var(--muted)}.live::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:6px;vertical-align:1px}
@@ -312,7 +316,7 @@ function tools(url: URL): string {
     `<a href="${esc(path)}?lang=${code}"${lang() === code ? ` class="current" aria-current="true"` : ""} hreflang="${code === "zh" ? "zh-CN" : "en"}">${label}</a>`;
   return (
     `<span class="lang">${link("zh", "中文")}${link("en", "English")}</span>` +
-    `<a href="${REPO_URL}" target="_blank" rel="noopener noreferrer" title="${esc(REPO_URL)}">GitHub</a>`
+    `<a class="gh" href="${REPO_URL}" target="_blank" rel="noopener noreferrer" title="${esc(REPO_URL)}">${GITHUB_MARK}GitHub</a>`
   );
 }
 
@@ -320,7 +324,7 @@ function tools(url: URL): string {
 function foot(): string {
   return (
     `<footer class="foot muted">Personal Dots MCP Bridge（${L("个人 Dots 消息桥接工具", "PDMB")}）· ` +
-    `<a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${esc(REPO_URL.replace(/^https:\/\//, ""))}</a></footer>`
+    `<a class="gh" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${GITHUB_MARK}${esc(REPO_URL.replace(/^https:\/\//, ""))}</a></footer>`
   );
 }
 
